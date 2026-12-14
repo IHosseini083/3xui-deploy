@@ -4,7 +4,7 @@ All notable changes to `3xui-deploy` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v3.0.0] - 2026-12-14
 
 ### Changed
 - **WebPanel UI redesign (field manual / signal schematic)**: one committed design direction replacing the generic dashboard: cool paper with subtle grain, ink-black editorial serif headlines and numerals, humanist sans body, mono annotations, OKLCH palette with ink as the primary action color and a single vermilion signal accent, numbered index sidebar (01-08), running-head topbar with double rule and underlined search line, ruled ledger KPI strip and manual-chapter sections with numbered headers instead of shadowed cards, square status tags, stamped uppercase buttons, underline tabs, asymmetric login title page with numbered index, and one staggered view-opening motion moment (reduced-motion respected). Dark theme is the same manual as a carbon copy; the default follows the OS preference and the toggle persists. Fully responsive (360px to large desktop, drawer + ruled bottom nav on mobile, 44px coarse-pointer targets), AA contrast computed in both themes, hash routing, modal focus trap, ARIA tabs, double-submit guards, and dirty-form preservation. Zero-dependency vanilla frontend, no webfonts or CDN, CSP and backend contracts preserved.
