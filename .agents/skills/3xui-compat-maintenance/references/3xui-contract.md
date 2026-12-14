@@ -7,7 +7,7 @@
 - Non-semver tags (`latest`, `dev-latest`) classified as `unknown_tag` (triggers warning and confirmation when interactive).
 
 ## Binary & Directory Discovery Order
-- **Go binary (`_xui_find_binary`)**: `/app/x-ui`, `/usr/local/x-ui/x-ui`, `/app/3x-ui`, `/proc/1/exe` — always verifies executable does NOT begin with `#!` (rejects `x-ui.sh` shell wrapper).
+- **Go binary (`_xui_find_binary`)**: `/app/x-ui`, `/usr/local/x-ui/x-ui`, `/app/3x-ui`, `/proc/1/exe`: always verifies executable does NOT begin with `#!` (rejects `x-ui.sh` shell wrapper).
 - **Important Test Hook**: `_xui_set_credentials_stdin` must keep the literal snippet `b=/app/x-ui; [ -x "$b" ] || b=/usr/local/x-ui/x-ui` so `tests/test_manage.sh` can mock it via `sed`.
 - **Database path (`_xui_detect_db_path`)**: `$XUI_DB_FOLDER/x-ui.db` -> `/etc/x-ui/x-ui.db` -> first `*.db` in `$XUI_DB_FOLDER`. Host SQLite path prefers `$INSTALL_DIR/db/<db_name>` before falling back to container `sqlite3`.
 - **GeoIP/GeoSite directory (`_xui_detect_bin_dir`)**: `$XUI_BIN_FOLDER` -> `/app/bin` -> `/usr/local/x-ui/bin`.

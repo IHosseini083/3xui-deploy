@@ -26,9 +26,21 @@ Use this skill when modifying `webpanel/*.py`, `webpanel/static/*`, or the WebPa
    - Never pass passwords via argv; `webpanel.auth` CLI reads passwords from `stdin`.
    - In `webpanel/static/app.js`, render dynamic strings with `.textContent` only (never `.innerHTML`).
    - Keep [API Contract Reference](./references/api-contract.md) updated when adding or changing endpoints.
+4. **Backend Contract Discipline**:
+   - Errors are structured JSON (`{"error": ...}`) with correct status codes; never drop a connection or report failure as success. Saturation returns `429` (job queue, login budgets) or `503` (sync wait, handler threads).
+   - Reject unknown enum values (for example subscription `mode`); never silently coerce input to a default that changes behavior.
+   - All operation output passes the redaction choke point (`auth.sanitize_log_text` / `sanitize_output_text`) before return, history, SSE, or logs. Extend that one place; do not add ad-hoc redaction.
+   - Probe targets use the resolve-and-pin SSRF validation in `webpanel/probe.py`; never fetch a user-supplied URL by hostname, and never follow redirects.
+   - Keep concurrency bounded: handler threads, async job queue, subprocess semaphore, output caps, process-group kill on timeout. SSE streams re-check authentication; session/job lists stay scoped to the caller.
+5. **Design System (field manual / signal schematic)**:
+   - One committed direction, documented at the top of `webpanel/static/app.css`. OKLCH tokens only; ink is the primary action color, the vermilion accent is signal only. Local font stacks only (serif display, humanist sans body, mono annotations); no webfonts, no Inter/Roboto/Arial/system-ui/Space Grotesk.
+   - Hairline rules, numbered index sections, ruled ledgers. No shadowed floating cards, card-in-card, gradients, glows, backdrop-blur, filler SaaS copy, decorative icons, or em dashes in user-facing copy. No fake controls or data: the Ctrl+K palette, alerts bell, and profile menu all read real state.
+   - Light theme is cool paper, dark is the carbon copy; default follows the OS preference, toggle persists. Responsive 360px to large desktop with zero horizontal overflow, 44px coarse-pointer targets, computed AA contrast in both themes, visible focus, ARIA semantics, modal focus trap, double-submit guards, dirty-form preservation.
+   - After UI changes, run an anti-slop review pass (silhouette test, first/second-order cliches, structural bloat, interaction polish; list the AI tells found, then fix them) and verify with real screenshots at desktop, tablet, and mobile widths.
 
 ## Verification
 
 1. Run `python3 -m py_compile webpanel/__init__.py webpanel/auth.py webpanel/probe.py webpanel/ops.py webpanel/server.py`.
 2. Run `python3 -m unittest discover -s tests -p "test_*.py" -v`.
 3. Run `bash tests/test_manage.sh` to verify Caddy `@webpanel` routing and path non-overlap.
+4. For frontend changes: `node --check webpanel/static/app.js` when Node is available, confirm zero em dashes in `webpanel/static/`, and screenshot login/dashboard plus one inner view at desktop (1440px), tablet (834px), and mobile (390px and 360px) in both themes; check for horizontal overflow and page errors.

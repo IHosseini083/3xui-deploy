@@ -888,6 +888,295 @@ EOF
     BIN_INSTALL_PATH="$orig_bin"
 }
 
+
+# ─── 11. Chunk B Hardening (B-01..B-06, B-20) ──────────────────────────────
+test_hardening_chunk_b() {
+    REMOTE=false
+    AUTO_YES=true
+    INTERACTIVE=false
+    # Restore real local execution helpers (earlier tests leak mocks).
+    run() { bash -c "$1"; }
+    run_out() { bash -c "$1" 2>/dev/null; }
+    run_q() { bash -c "$1" &>/dev/null; }
+    INBOUNDS_OVERRIDE='1|0|vless|127.0.0.1|10001|x|ws|none|/ws/|tcp'
+
+    # Validator overflow (B-20): huge digit strings must not wrap into range.
+    assert_fail "validate_port rejects overflow wrap to 443" validate_port "18446744073709552059"
+    assert_fail "validate_port rejects huge number" validate_port "99999999999999999999999"
+    assert_ok   "validate_port accepts leading zeros" validate_port "000443"
+    assert_fail "validate_uint_range rejects overflow" validate_uint_range "18446744073709551621" 0 23
+    assert_fail "cidr prefix rejects overflow" validate_cidr_entry "203.0.113.0/18446744073709551648"
+    assert_fail "validate_tag rejects overlong tag" validate_tag "$(printf 'a%.0s' {1..129})"
+    assert_fail "validate_ssh_user rejects leading dash" validate_ssh_user "-oProxyCommand=id"
+    assert_fail "validate_ssh_host rejects leading dash" validate_ssh_host "-evil.example.com"
+    assert_fail "validate_domain rejects numeric TLD" validate_domain "999.999.999.999"
+    assert_fail "semver rejects huge component" _semver_parse "99999999999999999999.0.0"
+    local rand_overflow
+    rand_overflow=$(generate_random_string 18446744073709552059)
+    assert_eq "16" "${#rand_overflow}" "random length overflow falls back"
+
+    # Caddyfile boundary validation (B-01).
+    local hard_dir="$TEST_TMP/hardening"
+    mkdir -p "$hard_dir/caddy"
+    INSTALL_DIR="$hard_dir"
+    WEBPANEL_ENABLED=false
+    PROBE_REDIRECT_ENABLED=false
+    assert_ok "generate_caddyfile valid inputs" generate_caddyfile "panel.example.com" "443" "ops@example.com" "2053" "/sec/" \
+        "same" "" "2096" "/sub/" "/json/" "false" "false" >/dev/null
+    local cf_before
+    cf_before=$(< "$hard_dir/caddy/Caddyfile")
+    assert_fail "caddyfile rejects evil panel path" generate_caddyfile "panel.example.com" "443" "" "2053" '/x/ } evil.example.com { reverse_proxy 127.0.0.1:22 } #/' \
+        "none" "" "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects evil domain" generate_caddyfile 'evil.example.com { } #' "443" "" "2053" "/sec/" \
+        "none" "" "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects overflow https port" generate_caddyfile "panel.example.com" "18446744073709552059" "" "2053" "/sec/" \
+        "none" "" "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects bad email" generate_caddyfile "panel.example.com" "443" 'a@b.com } evil {' "2053" "/sec/" \
+        "none" "" "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects bad sub_mode" generate_caddyfile "panel.example.com" "443" "" "2053" "/sec/" \
+        'dedicated } evil {' "" "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects evil sub path" generate_caddyfile "panel.example.com" "443" "" "2053" "/sec/" \
+        "same" "" "2096" '/sub/ } evil {' "/json/" "false" "false" >/dev/null 2>&1
+    assert_fail "caddyfile rejects evil sub domain" generate_caddyfile "panel.example.com" "443" "" "2053" "/sec/" \
+        "dedicated" 'sub.example.com } evil {' "2096" "/sub/" "/json/" "false" "false" >/dev/null 2>&1
+    assert_eq "$cf_before" "$(< "$hard_dir/caddy/Caddyfile")" "rejected caddyfile generation leaves file unchanged"
+    assert_not_contains "$(< "$hard_dir/caddy/Caddyfile")" "evil.example.com" "evil vhost not written to Caddyfile"
+
+    # DB/setting-supplied webBasePath is validated before use (B-01).
+    PANEL_PATH="/sec/"
+    _parse_panel_outputs $'webBasePath: /x/ } evil.example.com { #/\n' "" "" >/dev/null 2>&1
+    assert_eq "/sec/" "$PANEL_PATH" "invalid webBasePath from settings ignored"
+
+    # cert_revoke without Docker: local deletion + Caddyfile regen (B-09).
+    local rev_dir="$TEST_TMP/revoke-hardening"
+    mkdir -p "$rev_dir/cert/revoke-test.example.com" "$rev_dir/caddy"
+    INSTALL_DIR="$rev_dir"
+    : > "$rev_dir/cert/revoke-test.example.com/fullchain.pem"
+    : > "$rev_dir/cert/revoke-test.example.com/privkey.pem"
+    cat > "$rev_dir/caddy/proxy.conf" <<'CONF'
+PROXY_ENABLED="true"
+PROXY_DOMAIN="revoke-test.example.com"
+PROXY_PORT="443"
+PROXY_EMAIL="ops@example.com"
+SUB_MODE="none"
+CONF
+    cat > "$rev_dir/caddy/Caddyfile" <<'CADDY'
+revoke-test.example.com {
+    tls /root/cert/revoke-test.example.com/fullchain.pem /root/cert/revoke-test.example.com/privkey.pem
+}
+CADDY
+    is_running() { return 1; }
+    is_pg_running() { return 1; }
+    is_caddy_running() { return 1; }
+    get_panel_info() { PANEL_PORT="2053"; PANEL_PATH="/sec/"; load_proxy_conf; return 1; }
+    local revoke_err
+    revoke_err=$(cert_revoke "revoke-test.example.com" "bogus" 2>&1) || true
+    assert_contains "$revoke_err" "Invalid revocation reason" "cert_revoke validates reason before environment"
+    assert_ok "cert_revoke works without docker" cert_revoke "revoke-test.example.com" "superseded" >/dev/null
+    assert_fail "cert_revoke removed cert dir without docker" test -d "$rev_dir/cert/revoke-test.example.com"
+    assert_not_contains "$(< "$rev_dir/caddy/Caddyfile")" "tls /root/cert/revoke-test.example.com/" "Caddyfile no longer references revoked cert"
+
+    # cert_revoke partial failure is reported, not masked (B-09).
+    mkdir -p "$rev_dir/cert/revoke-test.example.com" "$rev_dir/db"
+    : > "$rev_dir/cert/revoke-test.example.com/fullchain.pem"
+    : > "$rev_dir/db/x-ui.db"
+    xui_db_get() { printf '/root/cert/revoke-test.example.com/fullchain.pem'; }
+    xui_db_set() { return 1; }
+    assert_fail "cert_revoke reports DB clear failure" cert_revoke "revoke-test.example.com" "superseded" >/dev/null 2>&1
+    assert_fail "cert_revoke still removed local cert on partial failure" test -d "$rev_dir/cert/revoke-test.example.com"
+
+    # Backup failure propagation (B-03).
+    local bk_install="$TEST_TMP/backup-install" bk_dir="$TEST_TMP/backup-out" fake_bin="$TEST_TMP/fake-bin"
+    mkdir -p "$bk_install/db" "$bk_dir" "$fake_bin"
+    INSTALL_DIR="$bk_install"
+    BACKUP_DIR="$bk_dir"
+    printf 'services: {}\n' > "$bk_install/compose.yaml"
+    printf 'fake-db\n' > "$bk_install/db/x-ui.db"
+    printf 'wal\n' > "$bk_install/db/x-ui.db-wal"
+    printf 'old\n' > "$bk_dir/backup_old.tar.gz"
+    is_deployed() { return 0; }
+    _is_postgres_backend() { return 1; }
+    local old_path="$PATH"
+    cat > "$fake_bin/sqlite3" <<'SH'
+#!/usr/bin/env sh
+echo "sqlite3 boom" >&2
+exit 1
+SH
+    chmod +x "$fake_bin/sqlite3"
+    export PATH="$fake_bin:$PATH"
+    LAST_BACKUP_ARCHIVE=""
+    assert_fail "backup fails when sqlite .backup fails" _perform_backup "backup" >/dev/null 2>&1
+    export PATH="$old_path"
+    assert_ok "old backup kept after failed backup" test -f "$bk_dir/backup_old.tar.gz"
+    assert_ok "source WAL untouched after failed backup" test -f "$bk_install/db/x-ui.db-wal"
+    local bk_count
+    bk_count=$(find "$bk_dir" -name 'backup_*.tar.gz' | wc -l | tr -d ' ')
+    assert_eq "1" "$bk_count" "no new archive kept after failed backup"
+
+    # pg_dump failure is a backup failure.
+    cat > "$fake_bin/docker" <<'SH'
+#!/usr/bin/env sh
+if [ "$1" = "ps" ]; then echo "3xui_postgres"; exit 0; fi
+echo "pg_dump boom" >&2
+exit 1
+SH
+    cat > "$fake_bin/sqlite3" <<'SH'
+#!/usr/bin/env sh
+# Host .backup success: sqlite3 -cmd ... src ".backup 'dst'"
+src="$3"
+arg="$4"
+dst=$(printf '%s' "$arg" | sed "s/.*'\(.*\)'.*/\1/")
+cp "$src" "$dst"
+SH
+    chmod +x "$fake_bin/docker" "$fake_bin/sqlite3"
+    _is_postgres_backend() { return 0; }
+    export PATH="$fake_bin:$PATH"
+    assert_fail "backup fails when pg_dump fails" _perform_backup "backup" >/dev/null 2>&1
+    export PATH="$old_path"
+    bk_count=$(find "$bk_dir" -name 'backup_*.tar.gz' | wc -l | tr -d ' ')
+    assert_eq "1" "$bk_count" "no archive kept after pg_dump failure"
+
+    # Successful backup verifies and archives.
+    rm -f "$fake_bin/docker"
+    _is_postgres_backend() { return 1; }
+    export PATH="$fake_bin:$PATH"
+    assert_ok "backup succeeds with working sqlite .backup" _perform_backup "backup" >/dev/null
+    export PATH="$old_path"
+    assert_ok "backup archive non-empty" test -s "$LAST_BACKUP_ARCHIVE"
+    assert_ok "backup archive lists cleanly" tar -tzf "$LAST_BACKUP_ARCHIVE" >/dev/null
+    assert_contains "$(tar -tzf "$LAST_BACKUP_ARCHIVE")" "compose.yaml" "backup archive contains compose.yaml"
+
+    # Restore compose validation (B-02).
+    INSTALL_DIR="$bk_install"
+    assert_ok "safe compose passes validation" _validate_restored_compose_content "$(printf 'services:\n  app:\n    volumes:\n      - $PWD/db/:/etc/x-ui/\n    cap_drop: [ALL]\n')"
+    assert_fail "privileged compose rejected" _validate_restored_compose_content "    privileged: true" >/dev/null 2>&1
+    assert_fail "host network compose rejected" _validate_restored_compose_content "    network_mode: host" >/dev/null 2>&1
+    assert_fail "root bind mount rejected" _validate_restored_compose_content "$(printf '    volumes:\n      - /:/host\n')" >/dev/null 2>&1
+    assert_fail "docker.sock mount rejected" _validate_restored_compose_content "$(printf '    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n')" >/dev/null 2>&1
+    assert_not_contains "$(< "$REPO_ROOT/manage.sh")" '|| tar -xzf' "no unsafe tar extraction fallback"
+
+    local rs_install="$TEST_TMP/restore-install" rs_src="$TEST_TMP/restore-src"
+    mkdir -p "$rs_install/db" "$rs_src/backup_x/db"
+    INSTALL_DIR="$rs_install"
+    printf 'services:\n  app:\n    image: example/app:1\n' > "$rs_install/compose.yaml"
+    printf 'live-db\n' > "$rs_install/db/x-ui.db"
+    printf 'services:\n  app:\n    privileged: true\n' > "$rs_src/backup_x/compose.yaml"
+    printf 'evil-db\n' > "$rs_src/backup_x/db/x-ui.db"
+    tar -czf "$TEST_TMP/evil-backup.tar.gz" -C "$rs_src" backup_x
+    _perform_backup() { LAST_BACKUP_ARCHIVE="$TEST_TMP/fake-snapshot.tar.gz"; return 0; }
+    AUTO_YES=false
+    assert_ok "restore cancelled at dangerous compose confirm" restore_panel "$TEST_TMP/evil-backup.tar.gz" <<< $'y\nn' >/dev/null 2>&1
+    assert_eq "live-db" "$(< "$rs_install/db/x-ui.db")" "dangerous restore left live DB untouched"
+    assert_not_contains "$(< "$rs_install/compose.yaml")" "privileged" "dangerous restore left live compose untouched"
+
+    # Pre-restore snapshot failure aborts restore.
+    _perform_backup() { return 1; }
+    AUTO_YES=true
+    assert_fail "restore aborts when snapshot fails" restore_panel "$TEST_TMP/evil-backup.tar.gz" >/dev/null 2>&1
+    assert_eq "live-db" "$(< "$rs_install/db/x-ui.db")" "snapshot-failed restore left live DB untouched"
+
+    # Safe restore applies.
+    printf 'services:\n  app:\n    image: example/app:2\n' > "$rs_src/backup_x/compose.yaml"
+    printf 'restored-db\n' > "$rs_src/backup_x/db/x-ui.db"
+    tar -czf "$TEST_TMP/safe-backup.tar.gz" -C "$rs_src" backup_x
+    _perform_backup() { LAST_BACKUP_ARCHIVE="$TEST_TMP/fake-snapshot.tar.gz"; return 0; }
+    detect_compose() { return 1; }
+    COMPOSE_CMD=""
+    AUTO_YES=false
+    assert_ok "safe restore applies" restore_panel "$TEST_TMP/safe-backup.tar.gz" <<< $'y\nn' >/dev/null 2>&1
+    assert_eq "restored-db" "$(< "$rs_install/db/x-ui.db")" "safe restore replaced DB"
+
+    # Self-update integrity (B-04).
+    assert_fail "required checksum fails without sums" _verify_checksum_required "" "manage.sh" "$REPO_ROOT/manage.sh" >/dev/null 2>&1
+    local upd_install="$TEST_TMP/upd-install" upd_bin="$TEST_TMP/upd-bin" upd_remote="$TEST_TMP/upd-remote"
+    mkdir -p "$upd_install" "$upd_bin" "$upd_remote/webpanel/static"
+    INSTALL_DIR="$upd_install"
+    BIN_INSTALL_PATH="$upd_bin/3xui-deploy"
+    printf '#!/usr/bin/env bash\n# 3X-UI Manager\nDEPLOY_VERSION="2.0.0"\n' > "$BIN_INSTALL_PATH"
+    chmod +x "$BIN_INSTALL_PATH"
+    cat > "$upd_remote/manage.sh" <<'EOF'
+#!/usr/bin/env bash
+# 3X-UI Manager
+DEPLOY_VERSION="2.9.0"
+exit 0
+EOF
+    (cd "$upd_remote" && if command -v sha256sum >/dev/null 2>&1; then sha256sum manage.sh; else shasum -a 256 manage.sh; fi) > "$upd_remote/SHA256SUMS.txt"
+    _deploy_http_get() {
+        local url="$1" dst="${2:-}"
+        local rel="${url##*/}"
+        case "$url" in
+            *"/webpanel/"*) rel="webpanel/${url##*/webpanel/}" ;;
+        esac
+        if [[ -n "$dst" ]]; then cp "$upd_remote/$rel" "$dst"; else cat "$upd_remote/$rel"; fi
+    }
+    _download_release_checksums() { return 1; }
+    AUTO_YES=true
+    assert_fail "self-update aborts when SHA256SUMS missing" self_update "v2.9.0" >/dev/null 2>&1
+    assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "missing-sums update left binary unchanged"
+
+    _download_release_checksums() { cp "$upd_remote/SHA256SUMS.txt" "$2"; }
+    assert_fail "self-update aborts on version mismatch" self_update "v9.9.9" >/dev/null 2>&1
+    assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "version-mismatch update left binary unchanged"
+
+    # WebPanel sync failure rolls back the already-updated CLI binary.
+    mkdir -p "$upd_install/webpanel"
+    printf '__version__ = "2.0.0"\n' > "$upd_install/webpanel/__init__.py"
+    printf 'SERVER=old\n' > "$upd_install/webpanel/server.py"
+    _deploy_http_get() {
+        local url="$1" dst="${2:-}"
+        case "$url" in
+            *"/manage.sh")
+                if [[ -n "$dst" ]]; then cp "$upd_remote/manage.sh" "$dst"; else cat "$upd_remote/manage.sh"; fi
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    assert_fail "self-update fails when webpanel sync fails" self_update "v2.9.0" >/dev/null 2>&1
+    assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "webpanel failure rolled back CLI binary"
+    assert_eq "SERVER=old" "$(< "$upd_install/webpanel/server.py")" "webpanel failure kept old webpanel files"
+
+    # Headless deploy default-credential + verification gates (B-05).
+    local dep_dir="$TEST_TMP/deploy-install"
+    mkdir -p "$dep_dir"
+    INSTALL_DIR="$dep_dir"
+    INTERACTIVE=false
+    ALLOW_DEFAULT_CREDS=false
+    is_deployed() { return 1; }
+    ensure_docker() { return 0; }
+    get_latest_version() { printf 'v2.5.0'; }
+    compose() { return 0; }
+    is_caddy_running() { return 1; }
+    get_target_ip() { printf '203.0.113.10'; }
+    format_panel_url() { printf 'http://203.0.113.10:2053/'; }
+    verify_panel_loaded() { PANEL_HAS_DEFAULT="true"; PANEL_USER="admin"; PANEL_LOAD_STATUS="loaded_direct"; return 0; }
+    get_panel_info() { PANEL_HAS_DEFAULT="true"; PANEL_USER="admin"; PANEL_PORT="2053"; PANEL_PATH="/"; PROXY_ENABLED=false; return 0; }
+    assert_fail "headless deploy fails with default credentials" deploy "sqlite" >/dev/null 2>&1
+    ALLOW_DEFAULT_CREDS=true
+    assert_ok "deploy opt-out allows default credentials" deploy "sqlite" >/dev/null 2>&1
+    verify_panel_loaded() { PANEL_LOAD_STATUS="backend_unreachable"; return 1; }
+    assert_fail "deploy fails when panel verification fails" deploy "sqlite" >/dev/null 2>&1
+    ALLOW_DEFAULT_CREDS=false
+
+    # Operation lock (B-06).
+    assert_ok "mutating CLI detection: deploy" _is_mutating_cli "deploy" ""
+    assert_fail "mutating CLI detection: status" _is_mutating_cli "status" ""
+    assert_fail "mutating CLI detection: certs list" _is_mutating_cli "certs" "list"
+    local lock_dir="$TEST_TMP/lock-install"
+    mkdir -p "$lock_dir"
+    INSTALL_DIR="$lock_dir"
+    REMOTE=false
+    _OP_LOCK_HELD=false
+    if command -v flock >/dev/null 2>&1; then
+        assert_ok "acquire operation lock" acquire_operation_lock
+        assert_fail "second operation lock refused" env XUI_SOURCE_ONLY=1 XUI_INSTALL_DIR="$lock_dir" HOME="$HOME" \
+            bash -c 'source "$1"; setup_terminal; acquire_operation_lock' _ "$REPO_ROOT/manage.sh" >/dev/null 2>&1
+    fi
+
+    INSTALL_DIR="$XUI_INSTALL_DIR"
+    BACKUP_DIR="$XUI_BACKUP_DIR"
+    INBOUNDS_OVERRIDE=""
+}
+
 test_validators
 test_panel_parsing_and_urls
 test_caddy_and_decoy
@@ -899,6 +1188,7 @@ test_subscription_verification
 test_security_audit
 test_extended_cli_and_guards
 test_versioning_and_self_update
+test_hardening_chunk_b
 
 printf 'Tests complete: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 (( FAIL_COUNT == 0 ))

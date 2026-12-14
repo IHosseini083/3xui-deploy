@@ -13,6 +13,7 @@ import posixpath
 import signal
 import sys
 import threading
+import time
 import urllib.parse
 from dataclasses import dataclass
 from http import cookies
@@ -29,8 +30,10 @@ MAX_JSON_BODY_BYTES = 1024 * 1024  # 1 MiB (allows custom decoy HTML safely)
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+    "object-src 'none'; worker-src 'none'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
+MAX_HANDLER_THREADS = 32
 
 
 @dataclass
@@ -45,6 +48,7 @@ class WebPanelConfig:
     session_idle_minutes: int = 30
     session_max_hours: int = 12
     monitor_interval_seconds: int = 60
+    proxy_port: int = 443
 
     @classmethod
     def from_install_dir(
@@ -63,18 +67,32 @@ class WebPanelConfig:
             bind_port = int(wp_conf.get("WEBPANEL_PORT", "2059"))
         except ValueError:
             bind_port = 2059
+        if not (1 <= bind_port <= 65535):
+            raise ValueError(f"Invalid WEBPANEL_PORT: {bind_port}")
 
         base_path = wp_conf.get("WEBPANEL_PATH", "/deploy/").strip() or "/deploy/"
         if not base_path.startswith("/"):
             base_path = "/" + base_path
         if not base_path.endswith("/"):
             base_path += "/"
+        # Fail closed on our own invariants (M11): the base path is the
+        # route-isolation boundary and flows into the cookie Path.
+        if base_path == "/" or not ops.validate_webpath_value(base_path.rstrip("/")):
+            raise ValueError(f"Invalid WEBPANEL_PATH: {base_path!r}")
 
         allowed_domain = (
             (wp_conf.get("WEBPANEL_DOMAIN") or proxy_conf.get("PROXY_DOMAIN") or "")
             .strip()
             .lower()
         )
+        if allowed_domain and not ops.validate_domain_name(allowed_domain):
+            raise ValueError(f"Invalid WEBPANEL_DOMAIN: {allowed_domain!r}")
+        try:
+            proxy_port = int(proxy_conf.get("PROXY_PORT", "443"))
+        except ValueError:
+            proxy_port = 443
+        if not (1 <= proxy_port <= 65535):
+            proxy_port = 443
         try:
             idle_min = int(wp_conf.get("WEBPANEL_SESSION_IDLE", "30"))
         except ValueError:
@@ -97,6 +115,7 @@ class WebPanelConfig:
             base_path=base_path,
             allowed_domain=allowed_domain,
             session_idle_minutes=max(5, min(1440, idle_min)),
+            proxy_port=proxy_port,
         )
 
 
@@ -122,6 +141,36 @@ def _is_loopback_peer(addr: str) -> bool:
 class DeployHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._handler_semaphore.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 39\r\nConnection: close\r\n\r\n"
+                    b'{"error":"Server busy; retry shortly."}'
+                )
+            except OSError:
+                pass
+            finally:
+                try:
+                    request.close()
+                except OSError:
+                    pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._handler_semaphore.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handler_semaphore.release()
 
     def __init__(
         self,
@@ -134,6 +183,11 @@ class DeployHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.auth_store = auth_store
         self.deploy_ops = deploy_ops
+        self._handler_semaphore = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+        # Queued jobs re-validate their actor session before running (M3).
+        deploy_ops.session_validator = (
+            lambda token_hash: auth_store.validate_session_hash(token_hash) is not None
+        )
         self._cfg_lock = threading.Lock()
         self._wp_conf_mtime = self._read_wp_mtime(deploy_ops.webpanel_conf_path)
         super().__init__(server_address, handler_cls)
@@ -146,7 +200,12 @@ class DeployHTTPServer(ThreadingHTTPServer):
             return 0.0
 
     def sync_runtime_config(self) -> None:
-        """Reload allowed_domain/base_path if webpanel.conf changed on disk."""
+        """Reload allowed_domain/base_path if webpanel.conf changed on disk.
+
+        Invalid values are refused (old config kept); a domain/base-path
+        change revokes all sessions so cookies cannot outlive the route
+        they were issued for (M11).
+        """
         wp_path = self.deploy_ops.webpanel_conf_path
         cur_mtime = self._read_wp_mtime(wp_path)
         if cur_mtime <= 0 or cur_mtime == self._wp_conf_mtime:
@@ -156,23 +215,35 @@ class DeployHTTPServer(ThreadingHTTPServer):
             if cur_mtime <= 0 or cur_mtime == self._wp_conf_mtime:
                 return
             wp_conf = ops.read_kv_conf(wp_path)
+            changed_route = False
             new_dom = wp_conf.get("WEBPANEL_DOMAIN", "").strip().lower()
             if new_dom and ops.validate_domain_name(new_dom):
-                self.config.allowed_domain = new_dom
-            new_bp = wp_conf.get("WEBPANEL_PATH", "").strip()
-            if new_bp:
-                self.config.base_path = ops.normalize_webpath(new_bp)
+                if new_dom != self.config.allowed_domain:
+                    self.config.allowed_domain = new_dom
+                    changed_route = True
+            new_bp_raw = wp_conf.get("WEBPANEL_PATH", "").strip()
+            if new_bp_raw:
+                new_bp = ops.normalize_webpath(new_bp_raw)
+                if new_bp != "/" and ops.validate_webpath_value(new_bp.rstrip("/")):
+                    if new_bp != self.config.base_path:
+                        self.config.base_path = new_bp
+                        changed_route = True
             try:
                 idle = int(wp_conf.get("WEBPANEL_SESSION_IDLE", str(self.config.session_idle_minutes)))
                 self.config.session_idle_minutes = self.auth_store.set_idle_minutes(idle)
             except ValueError:
                 pass
             self._wp_conf_mtime = cur_mtime
+            if changed_route:
+                self.auth_store.revoke_all_sessions("route_config_changed")
 
 
 class DeployRequestHandler(BaseHTTPRequestHandler):
-    server_version = f"3xui-deploy-web/{WEBPANEL_VERSION}"
+    server_version = "3xui-deploy-web"
     sys_version = ""
+    # Socket timeout: a trickling client cannot pin a handler thread (H4).
+    timeout = 30
+    _response_started = False
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress default stderr HTTP request logs with unvalidated tokens/headers.
@@ -198,7 +269,13 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
                 or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
             )
             if xfwd:
-                return xfwd.strip()
+                candidate = xfwd.strip()
+                try:
+                    # Only accept a syntactically valid IP as the rate-limit
+                    # / audit key; garbage falls back to the peer address.
+                    return str(ipaddress.ip_address(candidate))
+                except ValueError:
+                    pass
         return peer or "127.0.0.1"
 
     def _check_allowed_domain(self) -> bool:
@@ -217,27 +294,61 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             return False
         return host == expected
 
-    def _check_origin_header(self) -> bool:
-        origin = self.headers.get("Origin")
-        if not origin:
-            return True
-        parsed = urllib.parse.urlsplit(origin)
-        scheme = (parsed.scheme or "").lower()
-        host = (parsed.hostname or "").lower()
-        if not host or host != self.cfg.allowed_domain.strip().lower():
-            return False
-        xf_proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
-        if xf_proto == "https" and scheme != "https":
-            return False
-        return scheme in ("http", "https")
+    def _check_origin_header(self, require: bool = False) -> bool:
+        """Strict Origin check: scheme+host+port must match exactly (M6).
 
-    def _normalized_route(self) -> str:
+        When Origin is present it must be ``https://<allowed_domain>``
+        (with the configured proxy port). Login requires Origin/Referer
+        because it has no CSRF token; other mutations additionally require
+        the CSRF header, so an absent Origin there is tolerated for
+        non-browser API clients.
+        """
+        origin = self.headers.get("Origin")
+        is_referer = False
+        if not origin and require:
+            origin = self.headers.get("Referer")
+            is_referer = bool(origin)
+        if not origin:
+            return not require
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.username or parsed.password:
+            return False
+        if not is_referer and parsed.path not in ("", "/"):
+            return False
+        if (parsed.scheme or "").lower() != "https":
+            return False
+        if (parsed.hostname or "").lower() != self.cfg.allowed_domain.strip().lower():
+            return False
+        effective_port = port if port is not None else 443
+        return effective_port in (443, self.cfg.proxy_port)
+
+    def _normalized_route(self) -> str | None:
+        """Route under the configured base path, or None if outside it.
+
+        The prefix is enforced here, not only by Caddy's routing, so a
+        bare /api/... request reaching this loopback server directly is
+        not served (M11). The generated Caddyfile strips the prefix and
+        sets ``X-Forwarded-Prefix: <base>``; that exact header from the
+        loopback peer is the one accepted bare-path form, preserving the
+        existing Caddy contract.
+        """
         raw_path = urllib.parse.urlsplit(self.path).path or "/"
         base = self.cfg.base_path.rstrip("/")
-        if base and (raw_path == base or raw_path.startswith(base + "/")):
-            stripped = raw_path[len(base) :]
-            return stripped or "/"
-        return raw_path
+        if not base:
+            return None
+        if raw_path == base:
+            return "/"
+        if raw_path.startswith(base + "/"):
+            return raw_path[len(base) :] or "/"
+        peer = self.client_address[0] if self.client_address else ""
+        forwarded_prefix = (self.headers.get("X-Forwarded-Prefix") or "").strip().rstrip("/")
+        if _is_loopback_peer(peer) and forwarded_prefix == base:
+            return raw_path
+        return None
 
     def _query_params(self) -> dict[str, str]:
         qs = urllib.parse.parse_qs(
@@ -283,6 +394,10 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         self.send_header("Cache-Control", cache_control)
         if extra_headers:
             for k, v in extra_headers:
@@ -294,6 +409,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         payload: dict[str, Any],
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
+        self._response_started = True
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -303,14 +419,22 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_op_result(self, res: dict[str, Any]) -> None:
+        status = res.get("status")
         if res.get("accepted"):
             self._send_json(202, res)
+        elif status in (429, 503):
+            self._send_json(int(status), res)
         elif res.get("ok"):
             self._send_json(200, res)
         else:
             self._send_json(400, res)
 
+    def _send_body_error(self, err: str) -> None:
+        status = 415 if err.startswith("Unsupported Content-Type") else 400
+        self._send_json(status, {"error": err})
+
     def _send_text_error(self, status: int, message: str) -> None:
+        self._response_started = True
         body = message.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -320,6 +444,8 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self) -> tuple[bool, dict[str, Any], str]:
+        if self.headers.get("Transfer-Encoding"):
+            return False, {}, "Unsupported Transfer-Encoding."
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -328,6 +454,9 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             return False, {}, "Request body too large."
         if length == 0:
             return True, {}, ""
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            return False, {}, "Unsupported Content-Type; expected application/json."
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -336,6 +465,19 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             return False, {}, "JSON body must be an object."
         return True, data, ""
+
+    _BOOL_FIELDS = (
+        "async", "force", "force_compat", "enable", "json_enable", "encrypt",
+        "enabled", "randomize_path", "use_panel_cert", "use_sub_cert",
+    )
+
+    def _validate_bool_fields(self, body: dict[str, Any]) -> bool:
+        """Reject truthy-string coercion like {"async": "false"} (L5)."""
+        for field in self._BOOL_FIELDS:
+            if field in body and not isinstance(body[field], bool):
+                self._send_json(400, {"error": f"Field '{field}' must be a boolean."})
+                return False
+        return True
 
     def _require_auth(
         self, require_csrf: bool = False
@@ -353,6 +495,10 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             if not self.auth_store.verify_csrf(session, csrf_hdr):
                 self._send_json(403, {"error": "Invalid or missing CSRF token."})
                 return None, None
+        if token:
+            self._actor_ctx_token = ops.set_actor_context(
+                hashlib.sha256(token.encode("utf-8")).hexdigest()
+            )
         return session, token
 
     def _serve_static(self, rel_path: str, is_asset: bool = False) -> None:
@@ -386,6 +532,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
 
         etag = '"' + hashlib.sha256(data).hexdigest()[:16] + '"'
         cache_ctrl = "private, no-cache" if is_asset else "no-store"
+        self._response_started = True
         if is_asset and self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -407,12 +554,13 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _stream_job_sse(self, job_id: str) -> None:
-        snap = self.deploy_ops.get_job(job_id, since=0)
+    def _stream_job_sse(self, job_id: str, actor: str, token: str | None) -> None:
+        snap = self.deploy_ops.get_job(job_id, since=0, actor=actor)
         if not snap:
             self._send_json(404, {"error": "Job not found."})
             return
 
+        self._response_started = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Connection", "keep-alive")
@@ -433,8 +581,15 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
                 _write_event("done", snap)
                 return
 
-            while True:
-                upd = self.deploy_ops.wait_for_job_update(job_id, cursor, timeout=10.0)
+            deadline = time.monotonic() + 900  # cap stream lifetime (M4)
+            while time.monotonic() < deadline:
+                # Re-validate the session every cycle: a revoked/expired
+                # session must stop receiving job output (M4).
+                if not self.auth_store.validate_session(token, touch=False):
+                    break
+                upd = self.deploy_ops.wait_for_job_update(
+                    job_id, cursor, timeout=10.0, actor=actor
+                )
                 if not upd:
                     break
                 next_idx = int(upd.get("next_index", cursor))
@@ -450,7 +605,85 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    # -- dispatch with structured errors (M10) ---------------------------
+    def _dispatch(self, handler: Any) -> None:
+        self._response_started = False
+        self._actor_ctx_token = None
+        try:
+            handler()
+        except ops.JobQueueFull as exc:
+            if not self._response_started:
+                self._send_json(
+                    429,
+                    {"error": auth.sanitize_log_text(str(exc))},
+                    [("Retry-After", "30")],
+                )
+        except ops.OpBusy as exc:
+            if not self._response_started:
+                self._send_json(
+                    503,
+                    {"error": auth.sanitize_log_text(str(exc))},
+                    [("Retry-After", "10")],
+                )
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.auth_store.audit_log(
+                    "internal_error", "system", self._effective_client_ip(), str(exc)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if not self._response_started:
+                try:
+                    self._send_json(500, {"error": "Internal error."})
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            else:
+                self.close_connection = True
+        finally:
+            token = getattr(self, "_actor_ctx_token", None)
+            if token is not None:
+                ops.clear_actor_context(token)
+                self._actor_ctx_token = None
+
     def do_GET(self) -> None:
+        self._dispatch(self._handle_get)
+
+    def do_POST(self) -> None:
+        self._dispatch(self._handle_post)
+
+    def do_PUT(self) -> None:
+        self._dispatch(self._handle_put)
+
+    def _method_not_allowed(self) -> None:
+        self._response_started = False
+        self._send_json(405, {"error": "Method not allowed."})
+
+    def do_HEAD(self) -> None:
+        self._response_started = True
+        body = b'{"error":"Method not allowed."}'
+        self.send_response(405)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_common_headers()
+        self.end_headers()
+
+    do_OPTIONS = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """Structured JSON errors instead of default HTML pages (M10/L1)."""
+        if getattr(self, "_response_started", False):
+            self.close_connection = True
+            return
+        try:
+            self._send_json(int(code), {"error": message or "Request error."})
+        except (BrokenPipeError, ConnectionResetError, OSError, AttributeError):
+            self.close_connection = True
+
+    def _handle_get(self) -> None:
         if not self._check_allowed_domain():
             self._send_text_error(403, "Forbidden: domain mismatch")
             return
@@ -458,6 +691,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         raw_path = urllib.parse.urlsplit(self.path).path or "/"
         base = self.cfg.base_path.rstrip("/")
         if base and raw_path == base:
+            self._response_started = True
             self.send_response(308)
             self.send_header("Location", base + "/")
             self.send_header("Content-Length", "0")
@@ -466,6 +700,9 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             return
 
         route = self._normalized_route()
+        if route is None:
+            self._send_json(404, {"error": "Endpoint not found."})
+            return
         if route in ("/", "/index.html"):
             self._serve_static("index.html", is_asset=False)
             return
@@ -514,7 +751,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             sess, tok = self._require_auth(require_csrf=False)
             if not sess:
                 return
-            self._send_json(200, {"sessions": self.auth_store.list_sessions(tok)})
+            self._send_json(200, {"sessions": self.auth_store.list_sessions(tok, username=sess["username"])})
             return
 
         if route == "/api/overview":
@@ -631,7 +868,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
                 limit = int(params.get("limit", "50"))
             except ValueError:
                 limit = 50
-            self._send_json(200, {"jobs": self.deploy_ops.list_jobs(limit)})
+            self._send_json(200, {"jobs": self.deploy_ops.list_jobs(limit, actor=sess["username"])})
             return
 
         if route.startswith("/api/jobs/"):
@@ -641,7 +878,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             rest = route[len("/api/jobs/") :]
             if rest.endswith("/stream"):
                 job_id = rest[: -len("/stream")].strip("/")
-                self._stream_job_sse(job_id)
+                self._stream_job_sse(job_id, sess["username"], self._get_cookie_token())
                 return
             job_id = rest.strip("/")
             params = self._query_params()
@@ -649,7 +886,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
                 since = int(params.get("since", "0"))
             except ValueError:
                 since = 0
-            job = self.deploy_ops.get_job(job_id, since=since)
+            job = self.deploy_ops.get_job(job_id, since=since, actor=sess["username"])
             if not job:
                 self._send_json(404, {"error": "Job not found."})
                 return
@@ -658,22 +895,25 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Endpoint not found."})
 
-    def do_POST(self) -> None:
+    def _handle_post(self) -> None:
         if not self._check_allowed_domain():
             self._send_text_error(403, "Forbidden: domain mismatch")
             return
 
         route = self._normalized_route()
+        if route is None:
+            self._send_json(404, {"error": "Endpoint not found."})
+            return
         client_ip = self._effective_client_ip()
         user_agent = self.headers.get("User-Agent", "")
 
         if route == "/api/auth/login":
-            if not self._check_origin_header():
+            if not self._check_origin_header(require=True):
                 self._send_json(403, {"error": "Origin header mismatch."})
                 return
             ok_b, body, err_b = self._read_json_body()
             if not ok_b:
-                self._send_json(400, {"error": err_b})
+                self._send_body_error(err_b)
                 return
             username = str(body.get("username", "")).strip()
             password = str(body.get("password", ""))
@@ -708,6 +948,13 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             return
         actor = sess["username"]
 
+        ok_b, body, err_b = self._read_json_body()
+        if not ok_b:
+            self._send_body_error(err_b)
+            return
+        if not self._validate_bool_fields(body):
+            return
+
         if route == "/api/auth/logout":
             self.auth_store.logout(tok, client_ip)
             expired_cookie = self._format_session_cookie("deleted", max_age=0)
@@ -719,12 +966,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "revoked": cnt})
             return
 
-        ok_b, body, err_b = self._read_json_body()
-        if not ok_b:
-            self._send_json(400, {"error": err_b})
-            return
-
-        async_mode = bool(body.get("async", False))
+        async_mode = body.get("async", False) is True
 
         if route == "/api/auth/change-password":
             cur_pw = str(body.get("current_password", ""))
@@ -972,7 +1214,7 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Endpoint not found."})
 
-    def do_PUT(self) -> None:
+    def _handle_put(self) -> None:
         if not self._check_allowed_domain():
             self._send_text_error(403, "Forbidden: domain mismatch")
             return
@@ -982,13 +1224,18 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         actor = sess["username"]
         client_ip = self._effective_client_ip()
         route = self._normalized_route()
+        if route is None:
+            self._send_json(404, {"error": "Endpoint not found."})
+            return
 
         ok_b, body, err_b = self._read_json_body()
         if not ok_b:
-            self._send_json(400, {"error": err_b})
+            self._send_body_error(err_b)
             return
 
-        async_mode = bool(body.get("async", False))
+        if not self._validate_bool_fields(body):
+            return
+        async_mode = body.get("async", False) is True
 
         if route == "/api/probe":
             self.auth_store.audit_log(

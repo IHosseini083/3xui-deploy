@@ -31,24 +31,114 @@ WEAK_PASSWORDS = frozenset(
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 
+# --- Secret redaction (H3) -------------------------------------------------
+# Order matters: specific multi-token formats first, then generic
+# key[:=]value / "key": "value" forms. Applied to every operation output
+# line, history entry, SSE line, log line and audit detail before it is
+# returned to a browser or persisted.
+_SECRET_KEYS = (
+    r"password|passwd|pwd|passphrase|token|access[_-]?token|refresh[_-]?token|"
+    r"api[_-]?key|secret|client[_-]?secret|csrf(?:[_-]?token)?|"
+    r"session(?:[_-]?token|[_-]?id)?|sid|uuid|private[_-]?key"
+)
 REDACT_PATTERNS = (
+    # PEM private-key blocks (whole block, then a lone header line).
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+        "[REDACTED PRIVATE KEY]",
+    ),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*"), "[REDACTED PRIVATE KEY]"),
+    # Whole-value env assignments whose value must not survive at all.
     (re.compile(r"(XUI_DB_DSN=)[^\s'\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(POSTGRES_PASSWORD=)[^\s'\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(-password=)[^\s'\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(SSH_PASS(?:_B64)?=)[^\s'\"]+"), r"\1[REDACTED]"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(SSHPASS=)[^\s'\"]+"), r"\1[REDACTED]"),
+    # URL userinfo, e.g. postgres://user:pass@host/db (bare DSNs included).
+    (re.compile(r"(://[^/\s:@'\"]+):[^/\s@'\"]+@"), r"\1:[REDACTED]@"),
+    # Authorization / Cookie headers: redact the whole credential value.
+    (
+        re.compile(r"(Authorization\s*[:=]\s*)[^\r\n]+", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"((?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(3xui_deploy_sid=)[^;\s'\"]+"), r"\1[REDACTED]"),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1 [REDACTED]"),
+    # manage.sh summary formats (incl. the previously missed "Password : x").
     (re.compile(r"(PG Pass\s*:\s*)\S+"), r"\1[REDACTED]"),
-    (re.compile(r"(Generated password\s*:\s*)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(Generated password\s*:\s*)\S+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(WebPanel Auth\s*:\s*\S+\s*/\s*)\S+"), r"\1[REDACTED]"),
+    # JSON / quoted assignments: "password": "x", 'token': 'x', password="x y"
+    (
+        re.compile(
+            r"([\"']?(?:"
+            + _SECRET_KEYS
+            + r")[\"']?\s*[:=]\s*\")[^\"]*(\")",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(
+            r"([\"']?(?:"
+            + _SECRET_KEYS
+            + r")[\"']?\s*[:=]\s*')[^']*(')",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    # X-CSRF-Token: x / csrf_token=x and generic password=/token=/api_key=...
+    (
+        re.compile(
+            r"((?:x-)?(?:" + _SECRET_KEYS + r")\s*[:=]\s*)\S+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # "Password : x" / "passwd: x" style labels (colon required).
+    (
+        re.compile(r"\b((?:password|passwd|pwd|passphrase)\s*:\s*)\S+", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
 )
+
+MAX_SANITIZED_LINE_CHARS = 8192
 
 
 def sanitize_log_text(text: str) -> str:
-    """Strip control characters and redact sensitive credential patterns."""
+    """Strip control characters and redact sensitive credential patterns.
+
+    Single-line variant (audit fields, summaries, job lines): all control
+    characters including newlines collapse to spaces.
+    """
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
     for pattern, replacement in REDACT_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
+    return cleaned[:MAX_SANITIZED_LINE_CHARS]
+
+
+def sanitize_output_text(text: str) -> str:
+    """Redact secrets line-wise, preserving newlines (operation output).
+
+    This is the choke-point sanitizer for subprocess output: callers must
+    not return or persist raw manage.sh output.
+    """
+    raw = str(text or "")
+    # PEM blocks span lines; redact them before splitting.
+    raw = REDACT_PATTERNS[0][0].sub(REDACT_PATTERNS[0][1], raw)
+    lines = []
+    for line in raw.splitlines():
+        clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", line).rstrip("\r")
+        for pattern, replacement in REDACT_PATTERNS[1:]:
+            clean = pattern.sub(replacement, clean)
+        lines.append(clean[:MAX_SANITIZED_LINE_CHARS])
+    out = "\n".join(lines)
+    if raw.endswith("\n") and out:
+        out += "\n"
+    return out
 
 
 def has_control_chars(value: str) -> bool:
@@ -65,10 +155,15 @@ def validate_username(username: str) -> tuple[bool, str]:
     return True, ""
 
 
+MAX_PASSWORD_CHARS = 256
+
+
 def validate_strong_password(password: str) -> tuple[bool, str]:
     """Enforce the same password complexity policy as manage.sh."""
     if not password:
         return False, "Password cannot be empty."
+    if len(password) > MAX_PASSWORD_CHARS:
+        return False, f"Password must be at most {MAX_PASSWORD_CHARS} characters."
     if has_control_chars(password):
         return False, "Password cannot contain control characters."
     if len(password) < 12:
@@ -89,30 +184,112 @@ def validate_strong_password(password: str) -> tuple[bool, str]:
     return True, ""
 
 
+# --- Password hashing (M12) ----------------------------------------------
+# Versioned format: scrypt$v2$<n>$<r>$<p>$<salt_b64>$<dk_b64>
+# Legacy format:    scrypt$<salt_b64>$<dk_b64>   (n=16384, r=8, p=1)
+# n=65536 is a pragmatic step toward OWASP's scrypt guidance (n=131072);
+# 131072 needs ~128 MiB per concurrent verification, which is a memory-DoS
+# risk on the small VPSes this panel targets. Legacy hashes still verify
+# and are transparently rehashed on next successful login.
+SCRYPT_N = 65536
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_DKLEN = 32
+_LEGACY_PARAMS = (16384, 8, 1)
+
+
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+    # OpenSSL's default maxmem rejects n>=32768; size it explicitly.
+    maxmem = 128 * n * r * p + 64 * 1024 * 1024
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=dklen, maxmem=maxmem
+    )
+
+
 def hash_password(password: str) -> str:
-    """Derive a salted scrypt password hash string."""
+    """Derive a salted, parameter-versioned scrypt password hash string."""
     salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
-    return "scrypt${}${}".format(
+    dk = _scrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN)
+    return "scrypt$v2${}${}${}${}${}".format(
+        SCRYPT_N,
+        SCRYPT_R,
+        SCRYPT_P,
         base64.b64encode(salt).decode("ascii"),
         base64.b64encode(dk).decode("ascii"),
     )
 
 
+def _parse_stored_hash(stored_hash: str) -> tuple[int, int, int, bytes, bytes] | None:
+    """Parse + bound-check a stored hash; None for anything malformed.
+
+    Bounds stop a crafted/corrupt auth.json from crashing login (M10) or
+    forcing a huge scrypt allocation.
+    """
+    if not stored_hash or not isinstance(stored_hash, str) or len(stored_hash) > 512:
+        return None
+    parts = stored_hash.split("$")
+    try:
+        if len(parts) == 3 and parts[0] == "scrypt":
+            n, r, p = _LEGACY_PARAMS
+            salt_b64, dk_b64 = parts[1], parts[2]
+        elif len(parts) == 7 and parts[0] == "scrypt" and parts[1] == "v2":
+            n, r, p = int(parts[2]), int(parts[3]), int(parts[4])
+            salt_b64, dk_b64 = parts[5], parts[6]
+        else:
+            return None
+        salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
+        expected = base64.b64decode(dk_b64.encode("ascii"), validate=True)
+    except Exception:  # noqa: BLE001
+        return None
+    if n < 1024 or n > 262144 or (n & (n - 1)) != 0:
+        return None
+    if not (1 <= r <= 32 and 1 <= p <= 16):
+        return None
+    if 128 * n * r * p > 256 * 1024 * 1024:
+        return None
+    if not (8 <= len(salt) <= 64 and 16 <= len(expected) <= 64):
+        return None
+    return n, r, p, salt, expected
+
+
 def verify_password(password: str, stored_hash: str) -> bool:
     """Verify password against stored scrypt hash in constant time."""
-    if not password or not stored_hash:
+    if not password or len(password) > 1024:
         return False
-    parts = stored_hash.split("$")
-    if len(parts) != 3 or parts[0] != "scrypt":
+    parsed = _parse_stored_hash(stored_hash)
+    if parsed is None:
         return False
+    n, r, p, salt, expected = parsed
     try:
-        salt = base64.b64decode(parts[1].encode("ascii"), validate=True)
-        expected = base64.b64decode(parts[2].encode("ascii"), validate=True)
+        derived = _scrypt(password, salt, n, r, p, len(expected))
     except Exception:  # noqa: BLE001
         return False
-    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
     return hmac.compare_digest(derived, expected)
+
+
+def hash_needs_rehash(stored_hash: str) -> bool:
+    """True if the stored hash uses legacy/weaker-than-current parameters."""
+    parsed = _parse_stored_hash(stored_hash)
+    if parsed is None:
+        return False
+    n, r, p, _salt, _dk = parsed
+    if len(stored_hash.split("$")) == 3:
+        return True
+    return n < SCRYPT_N or r < SCRYPT_R
+
+
+_dummy_hash: str | None = None
+_dummy_lock = threading.Lock()
+
+
+def _get_dummy_hash() -> str:
+    """Timing-equalization hash, computed once per process (not per store)."""
+    global _dummy_hash
+    if _dummy_hash is None:
+        with _dummy_lock:
+            if _dummy_hash is None:
+                _dummy_hash = hash_password("DummyTimingProtection!2026")
+    return _dummy_hash
 
 
 def _atomic_write_json(path: str, payload: dict[str, Any], mode: int = 0o600) -> None:
@@ -124,8 +301,18 @@ def _atomic_write_json(path: str, payload: dict[str, Any], mode: int = 0o600) ->
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, path)
         os.chmod(path, mode)
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -138,7 +325,12 @@ class AuthStore:
     """Thread-safe credential store, session manager, rate limiter, and audit logger."""
 
     RATE_WINDOW_SEC = 900
-    MAX_FAILURES = 5
+    MAX_FAILURES = 5  # per IP
+    MAX_ACCOUNT_FAILURES = 10  # per account, across all IPs (M1)
+    MAX_GLOBAL_FAILURES = 100  # across all accounts/IPs (M1)
+    MAX_SESSIONS_PER_USER = 10
+    # Bound concurrent scrypt work so a login flood cannot exhaust CPU/RAM.
+    _verify_semaphore = threading.BoundedSemaphore(4)
 
     def __init__(
         self,
@@ -153,8 +345,30 @@ class AuthStore:
         self.max_seconds = max(1, int(max_hours)) * 3600
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        # Failure buckets keyed "ip:<ip>", "acct:<user>", "global".
         self._failures: dict[str, list[float]] = {}
-        self._dummy_hash = hash_password("DummyTimingProtection!2026")
+        self._auth_file_stamp = self._stat_stamp()
+
+    # -- auth.json handling ------------------------------------------------
+    def _stat_stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(self.auth_file)
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _check_external_auth_change_locked(self) -> None:
+        """Revoke all sessions if auth.json changed outside this process (M5).
+
+        Covers `python3 -m webpanel.auth set-password` / manage.sh resets:
+        the running server must not keep pre-reset sessions alive.
+        """
+        stamp = self._stat_stamp()
+        if stamp != self._auth_file_stamp:
+            self._auth_file_stamp = stamp
+            if self._sessions:
+                self._sessions.clear()
+                self.audit_log("sessions_revoked_external_auth_change", "system", "-")
 
     def _load_auth_data(self) -> dict[str, Any]:
         if not os.path.isfile(self.auth_file):
@@ -162,26 +376,42 @@ class AuthStore:
         try:
             with open(self.auth_file, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
-                return {"version": 1, "users": {}}
-            return data
         except Exception:  # noqa: BLE001
             return {"version": 1, "users": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+            return {"version": 1, "users": {}}
+        # Drop malformed user records instead of crashing on them (M10).
+        users = {
+            name: rec
+            for name, rec in data["users"].items()
+            if isinstance(name, str)
+            and isinstance(rec, dict)
+            and isinstance(rec.get("password_hash"), str)
+        }
+        return {"version": data.get("version", 1), "users": users}
 
     def audit_log(self, event: str, actor: str, ip: str, detail: str = "") -> None:
         """Append a sanitized audit line to the webpanel audit log."""
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _field(value: str) -> str:
+            # No spaces/'=' so a crafted username cannot forge audit fields.
+            return re.sub(r"[\s=]+", "_", sanitize_log_text(value or "-")) or "-"
+
         line = "{} [AUDIT] event={} actor={} ip={} detail={}\n".format(
             ts,
-            sanitize_log_text(event),
-            sanitize_log_text(actor or "-"),
-            sanitize_log_text(ip or "-"),
+            _field(event),
+            _field(actor),
+            _field(ip),
             sanitize_log_text(detail),
         )
         try:
             log_dir = os.path.dirname(os.path.abspath(self.audit_log_file))
             os.makedirs(log_dir, mode=0o700, exist_ok=True)
-            fd = os.open(self.audit_log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(self.audit_log_file, flags, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line)
         except OSError:
@@ -189,6 +419,7 @@ class AuthStore:
 
     def has_users(self) -> bool:
         with self._lock:
+            self._check_external_auth_change_locked()
             return bool(self._load_auth_data().get("users"))
 
     def set_user_password(self, username: str, password: str, overwrite: bool = True) -> tuple[bool, str]:
@@ -205,13 +436,21 @@ class AuthStore:
             users = data.setdefault("users", {})
             if username in users and not overwrite:
                 return True, "User already exists; preserved existing credentials."
+        # Hash outside the lock (M1): scrypt must not stall session checks.
+        new_hash = hash_password(password)
+        with self._lock:
+            data = self._load_auth_data()
+            users = data.setdefault("users", {})
+            if username in users and not overwrite:
+                return True, "User already exists; preserved existing credentials."
             now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             users[username] = {
-                "password_hash": hash_password(password),
+                "password_hash": new_hash,
                 "updated_at": now_iso,
                 "created_at": users.get(username, {}).get("created_at", now_iso),
             }
             _atomic_write_json(self.auth_file, data, mode=0o600)
+            self._auth_file_stamp = self._stat_stamp()
             return True, "Credentials saved."
 
     def _prune_sessions_locked(self, now: float) -> None:
@@ -223,18 +462,47 @@ class AuthStore:
         for key in expired:
             self._sessions.pop(key, None)
 
-    def _check_rate_limit_locked(self, client_ip: str, now: float) -> int:
-        recent = [ts for ts in self._failures.get(client_ip, []) if now - ts <= self.RATE_WINDOW_SEC]
-        if recent:
-            self._failures[client_ip] = recent
-        else:
-            self._failures.pop(client_ip, None)
-        if len(recent) >= self.MAX_FAILURES:
-            oldest = recent[0]
-            return max(1, int(self.RATE_WINDOW_SEC - (now - oldest)))
-        return 0
+    # -- rate limiting (M1) --------------------------------------------------
+    def _prune_failures_locked(self, now: float) -> None:
+        for key in list(self._failures):
+            recent = [ts for ts in self._failures[key] if now - ts <= self.RATE_WINDOW_SEC]
+            if recent:
+                self._failures[key] = recent
+            else:
+                del self._failures[key]
+
+    def _rate_limit_retry_locked(self, username: str, client_ip: str, now: float) -> int:
+        """Seconds to wait if any of ip/account/global budgets is exhausted."""
+        self._prune_failures_locked(now)
+        budgets = (
+            (f"ip:{client_ip}", self.MAX_FAILURES),
+            (f"acct:{(username or '').lower()}", self.MAX_ACCOUNT_FAILURES),
+            ("global", self.MAX_GLOBAL_FAILURES),
+        )
+        retry = 0
+        for key, limit in budgets:
+            recent = self._failures.get(key, [])
+            if len(recent) >= limit:
+                retry = max(retry, int(self.RATE_WINDOW_SEC - (now - recent[0])) + 1)
+        return max(0, retry)
+
+    def _record_failure_locked(self, username: str, client_ip: str, now: float) -> None:
+        for key in (f"ip:{client_ip}", f"acct:{(username or '').lower()}", "global"):
+            self._failures.setdefault(key, []).append(now)
+
+    def _clear_failures_locked(self, username: str, client_ip: str) -> None:
+        # Success clears ip+account (not global: other attackers may be active).
+        self._failures.pop(f"ip:{client_ip}", None)
+        self._failures.pop(f"acct:{(username or '').lower()}", None)
 
     def _create_session_locked(self, username: str, client_ip: str, user_agent: str, now: float) -> dict[str, Any]:
+        # Cap concurrent sessions per user, evicting the oldest.
+        mine = sorted(
+            (k for k, s in self._sessions.items() if s.get("username") == username),
+            key=lambda k: self._sessions[k]["created_at"],
+        )
+        while len(mine) >= self.MAX_SESSIONS_PER_USER:
+            self._sessions.pop(mine.pop(0), None)
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -259,11 +527,12 @@ class AuthStore:
         self, username: str, password: str, client_ip: str, user_agent: str = ""
     ) -> tuple[bool, dict[str, Any]]:
         """Authenticate credentials with rate limiting and session creation."""
-        now = time.time()
         ip_key = client_ip or "unknown"
+        username = username or ""
         with self._lock:
-            self._prune_sessions_locked(now)
-            retry_after = self._check_rate_limit_locked(ip_key, now)
+            self._check_external_auth_change_locked()
+            self._prune_sessions_locked(time.time())
+            retry_after = self._rate_limit_retry_locked(username, ip_key, time.time())
             if retry_after > 0:
                 self.audit_log("login_rate_limited", username, ip_key, f"retry_after={retry_after}s")
                 return False, {
@@ -271,24 +540,42 @@ class AuthStore:
                     "error": f"Too many failed login attempts. Retry in {retry_after}s.",
                     "retry_after": retry_after,
                 }
-
             data = self._load_auth_data()
-            users = data.get("users", {})
-            user_rec = users.get(username)
+            user_rec = data.get("users", {}).get(username)
             stored_hash = user_rec.get("password_hash", "") if isinstance(user_rec, dict) else ""
 
-            if not stored_hash:
-                verify_password(password, self._dummy_hash)
-                valid = False
-            else:
-                valid = verify_password(password, stored_hash)
+        # scrypt outside the lock, with bounded concurrency (M1/H4).
+        if not self._verify_semaphore.acquire(timeout=5):
+            return False, {
+                "status": 429,
+                "error": "Too many login attempts in progress. Retry shortly.",
+                "retry_after": 5,
+            }
+        try:
+            valid = verify_password(password, stored_hash or _get_dummy_hash()) and bool(stored_hash)
+            # Transparent upgrade of legacy hashes, computed outside the lock.
+            upgraded_hash = hash_password(password) if valid and hash_needs_rehash(stored_hash) else ""
+        finally:
+            self._verify_semaphore.release()
 
+        now = time.time()
+        with self._lock:
             if not valid:
-                self._failures.setdefault(ip_key, []).append(now)
+                self._record_failure_locked(username, ip_key, now)
                 self.audit_log("login_failed", username, ip_key, "invalid_credentials")
                 return False, {"status": 401, "error": "Invalid username or password."}
-
-            self._failures.pop(ip_key, None)
+            if upgraded_hash:
+                data = self._load_auth_data()
+                rec = data.get("users", {}).get(username)
+                if isinstance(rec, dict) and rec.get("password_hash") == stored_hash:
+                    rec["password_hash"] = upgraded_hash
+                    rec["updated_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    try:
+                        _atomic_write_json(self.auth_file, data, mode=0o600)
+                        self._auth_file_stamp = self._stat_stamp()
+                    except OSError:
+                        pass
+            self._clear_failures_locked(username, ip_key)
             session = self._create_session_locked(username, ip_key, user_agent, now)
             self.audit_log("login_success", username, ip_key, f"sid={session['sid_id']}")
             return True, session
@@ -298,8 +585,15 @@ class AuthStore:
         if not session_token:
             return None
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+        return self.validate_session_hash(token_hash, touch=touch)
+
+    def validate_session_hash(self, token_hash: str | None, touch: bool = False) -> dict[str, Any] | None:
+        """Validate by stored token hash (queued-job re-auth, M3)."""
+        if not token_hash:
+            return None
         now = time.time()
         with self._lock:
+            self._check_external_auth_change_locked()
             self._prune_sessions_locked(now)
             sess = self._sessions.get(token_hash)
             if not sess:
@@ -310,13 +604,15 @@ class AuthStore:
 
     @staticmethod
     def verify_csrf(session: dict[str, Any] | None, header_token: str | None) -> bool:
-        """Constant-time CSRF header token check."""
+        """Constant-time CSRF header token check (non-ASCII safe, M10)."""
         if not session or not header_token:
             return False
         expected = session.get("csrf_token", "")
         if not expected:
             return False
-        return hmac.compare_digest(expected, header_token)
+        return hmac.compare_digest(
+            str(expected).encode("utf-8"), str(header_token).encode("utf-8")
+        )
 
     def logout(self, session_token: str | None, client_ip: str = "") -> bool:
         """Invalidate the given session token."""
@@ -329,6 +625,14 @@ class AuthStore:
                 self.audit_log("logout", removed.get("username", ""), client_ip, f"sid={removed.get('sid_id', '')}")
                 return True
             return False
+
+    def revoke_all_sessions(self, reason: str = "") -> int:
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+            if count:
+                self.audit_log("sessions_revoked_all", "system", "-", reason)
+            return count
 
     def change_password(
         self,
@@ -343,18 +647,43 @@ class AuthStore:
         ok_p, msg_p = validate_strong_password(new_password)
         if not ok_p:
             return False, msg_p, None
+        if new_password == current_password:
+            return False, "New password must differ from the current password.", None
+
+        ip_key = client_ip or "unknown"
+        with self._lock:
+            # Rate-limit current-password guessing too (M1).
+            retry_after = self._rate_limit_retry_locked(username, ip_key, time.time())
+            if retry_after > 0:
+                self.audit_log("password_change_rate_limited", username, ip_key)
+                return False, f"Too many failed attempts. Retry in {retry_after}s.", None
+            data = self._load_auth_data()
+            user_rec = data.get("users", {}).get(username)
+            stored_hash = user_rec.get("password_hash", "") if isinstance(user_rec, dict) else ""
+
+        if not self._verify_semaphore.acquire(timeout=5):
+            return False, "Too many attempts in progress. Retry shortly.", None
+        try:
+            valid = bool(stored_hash) and verify_password(current_password, stored_hash)
+            new_hash = hash_password(new_password) if valid else ""
+        finally:
+            self._verify_semaphore.release()
 
         now = time.time()
         with self._lock:
+            if not valid:
+                self._record_failure_locked(username, ip_key, now)
+                self.audit_log("password_change_failed", username, ip_key, "bad_current_password")
+                return False, "Current password is incorrect.", None
             data = self._load_auth_data()
             user_rec = data.get("users", {}).get(username)
-            if not isinstance(user_rec, dict) or not verify_password(current_password, user_rec.get("password_hash", "")):
-                self.audit_log("password_change_failed", username, client_ip, "bad_current_password")
-                return False, "Current password is incorrect.", None
-
-            user_rec["password_hash"] = hash_password(new_password)
+            if not isinstance(user_rec, dict) or user_rec.get("password_hash") != stored_hash:
+                return False, "Credentials changed concurrently; please sign in again.", None
+            user_rec["password_hash"] = new_hash
             user_rec["updated_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             _atomic_write_json(self.auth_file, data, mode=0o600)
+            self._auth_file_stamp = self._stat_stamp()
+            self._clear_failures_locked(username, ip_key)
 
             # Rotate active session and drop all other active sessions for this user.
             for k in [k for k, v in self._sessions.items() if v.get("username") == username]:
@@ -363,14 +692,24 @@ class AuthStore:
             self.audit_log("password_changed", username, client_ip, "sessions_rotated")
             return True, "Password updated and sessions rotated.", rotated
 
-    def list_sessions(self, current_token: str | None) -> list[dict[str, Any]]:
-        """List active sessions without exposing secret tokens."""
+    def list_sessions(
+        self, current_token: str | None, username: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List the caller's own active sessions (scoped, M9)."""
         cur_hash = hashlib.sha256(current_token.encode("utf-8")).hexdigest() if current_token else ""
         now = time.time()
         with self._lock:
+            self._check_external_auth_change_locked()
             self._prune_sessions_locked(now)
+            owner = username
+            if owner is None and cur_hash in self._sessions:
+                owner = self._sessions[cur_hash].get("username")
+            if not owner:
+                return []
             out: list[dict[str, Any]] = []
             for th, s in self._sessions.items():
+                if s.get("username") != owner:
+                    continue
                 out.append(
                     {
                         "sid": s["sid_id"],

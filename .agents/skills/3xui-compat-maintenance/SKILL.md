@@ -21,7 +21,8 @@ Use this skill whenever `mhsanaei/3x-ui` introduces new versions, CLI flag chang
    - Report unsupported versions, missing binaries, or DB schema drift explicitly via `report_diagnostic` (never ignore silently). Allow explicit override only via `--force-compat`.
 3. **Atomic & Rollback-Safe Operations**:
    - All `apply_version` updates must execute: `classify -> pull -> preflight -> snapshot (compose.yaml.bak + pre_update backup) -> apply -> verify -> auto-rollback on failure`.
-   - Maintain structured stage tracking (`log_stage <op> <stage> <msg>`) and sanitize all secrets in `_sanitize_log_text` before writing logs.
+   - Maintain structured stage tracking (`log_stage <op> <stage> <msg>`) and sanitize all secrets in `_sanitize_log_text` before writing logs. The WebPanel mirrors this with its own redaction choke point in `webpanel/auth.py`; keep both current when new secret formats appear.
+   - Mutating local operations hold the `flock` operation lock (`$INSTALL_DIR/.manage.lock`); do not add code paths that mutate state outside it. Release self-updates require `SHA256SUMS.txt` verification and roll back all targets on partial failure; preserve that behavior when touching update code.
 
 ## Workflow for Adding Support for a New 3x-ui Major Release
 

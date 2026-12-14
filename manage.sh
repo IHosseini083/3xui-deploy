@@ -43,6 +43,11 @@ COMPOSE_CMD=""
 XUI_LOG_FILE="${XUI_LOG_FILE:-}"
 XUI_DEBUG="${XUI_DEBUG:-0}"
 FORCE_COMPAT=false
+ALLOW_DEFAULT_CREDS=false
+[[ "${XUI_ALLOW_DEFAULT_CREDENTIALS:-0}" == "1" ]] && ALLOW_DEFAULT_CREDS=true
+_OP_LOCK_HELD=false
+_OP_LOCK_FD=""
+_OP_LOCK_FILE=""
 CURRENT_OP="init"
 CURRENT_STAGE="startup"
 
@@ -314,9 +319,18 @@ urlencode() {
     printf '%s' "$out"
 }
 
+# Length-check before arithmetic so huge digit strings cannot wrap mod 2^64
+# into an in-range value (B-20). min/max are trusted internal constants.
+validate_uint_range() {
+    local v="${1-}" min="${2:-0}" max="${3:-0}"
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    while [[ ${#v} -gt 1 && "$v" == 0* ]]; do v="${v#0}"; done
+    [[ ${#v} -le ${#max} ]] || return 1
+    (( 10#$v >= min && 10#$v <= max ))
+}
+
 validate_port() {
-    local port="${1-}"
-    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+    validate_uint_range "${1-}" 1 65535
 }
 
 validate_ipv4() {
@@ -403,7 +417,9 @@ _format_host_port() {
 
 validate_domain() {
     local d="${1-}"
-    [[ ${#d} -le 253 && "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]
+    [[ ${#d} -le 253 && "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]] || return 1
+    # Reject all-numeric TLDs (IP lookalikes such as 999.999.999.999).
+    [[ "${d##*.}" =~ [a-zA-Z] ]]
 }
 
 validate_domain_or_ip() {
@@ -474,9 +490,9 @@ validate_cidr_entry() {
         [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
     fi
     if validate_ipv4 "$addr"; then
-        [[ -z "$prefix" ]] || (( 10#$prefix >= 0 && 10#$prefix <= 32 ))
+        [[ -z "$prefix" ]] || validate_uint_range "$prefix" 0 32
     elif validate_ipv6 "$addr"; then
-        [[ -z "$prefix" ]] || (( 10#$prefix >= 0 && 10#$prefix <= 128 ))
+        [[ -z "$prefix" ]] || validate_uint_range "$prefix" 0 128
     else
         return 1
     fi
@@ -502,7 +518,7 @@ validate_email() {
 
 validate_tag() {
     local t="${1-}"
-    [[ "$t" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]
+    [[ ${#t} -ge 1 && ${#t} -le 128 && "$t" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]
 }
 
 validate_webpath() {
@@ -519,12 +535,12 @@ validate_pg_ident() {
 
 validate_ssh_host() {
     local h="${1-}"
-    [[ -n "$h" && "$h" =~ ^[a-zA-Z0-9._:-]+$ ]]
+    [[ -n "$h" && "$h" != -* && ${#h} -le 253 && "$h" =~ ^[a-zA-Z0-9._:-]+$ ]]
 }
 
 validate_ssh_user() {
     local u="${1-}"
-    [[ -n "$u" && "$u" =~ ^[a-zA-Z0-9._-]+$ ]]
+    [[ -n "$u" && "$u" != -* && ${#u} -le 64 && "$u" =~ ^[a-zA-Z0-9._-]+$ ]]
 }
 
 validate_abs_path() {
@@ -575,7 +591,8 @@ has_control_chars() {
 
 generate_random_string() {
     local length="${1:-16}"
-    [[ "$length" =~ ^[0-9]+$ ]] && (( length > 0 )) || length=16
+    validate_uint_range "$length" 1 4096 || length=16
+    length=$(( 10#$length ))
     local out="" chunk="" iter=0
     # Use dd + tr (never head) so tr never trips SIGPIPE under set -o pipefail.
     while (( ${#out} < length && iter < 8 )); do
@@ -880,6 +897,61 @@ confirm() {
     local choice=""
     read -rp "  ${prompt} [y/N]: " choice
     [[ "$choice" =~ ^[Yy]$ ]]
+}
+
+# Unique sibling path for temp/backup files so concurrent or crashed runs do
+# not collide on fixed .bak/.tmp names (B-06). Works for remote paths too
+# (the name is generated locally but only used as a path string).
+_unique_sibling_path() {
+    printf '%s.%s.%s' "${1-}" "$$" "$(generate_random_string 8)"
+}
+
+# Exclusive operation lock for mutating CLI operations (B-06). Local mode
+# only: in remote/SSH mode the lock would guard the workstation, not the
+# target, so it is skipped (documented limitation). Degrades gracefully
+# when flock is unavailable or the lock file cannot be opened.
+acquire_operation_lock() {
+    $_OP_LOCK_HELD && return 0
+    $REMOTE && return 0
+    [[ "${XUI_DISABLE_OP_LOCK:-0}" == "1" ]] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    local lock_file=""
+    if [[ -d "$INSTALL_DIR" && -w "$INSTALL_DIR" ]]; then
+        lock_file="$INSTALL_DIR/.manage.lock"
+    elif [[ -d "$(dirname "$INSTALL_DIR")" && -w "$(dirname "$INSTALL_DIR")" ]]; then
+        lock_file="$(dirname "$INSTALL_DIR")/.$(basename "$INSTALL_DIR").manage.lock"
+    else
+        return 0
+    fi
+    # Refuse a pre-planted symlink as the lock file.
+    [[ -L "$lock_file" ]] && { warn "Refusing symlinked operation lock file: $lock_file"; return 0; }
+    exec {_OP_LOCK_FD}>"$lock_file" || return 0
+    if ! flock -n "$_OP_LOCK_FD"; then
+        error "Another 3xui-deploy operation is already in progress (lock: $lock_file). Wait for it to finish, then retry."
+        exec {_OP_LOCK_FD}>&-
+        _OP_LOCK_FD=""
+        return 1
+    fi
+    _OP_LOCK_HELD=true
+    _OP_LOCK_FILE="$lock_file"
+    printf '%s\n' "$$" >&"$_OP_LOCK_FD" 2>/dev/null || true
+    return 0
+}
+
+# Whether a CLI command mutates state (and therefore needs the lock).
+_is_mutating_cli() {
+    local cmd="${1:-}" arg="${2:-}"
+    case "$cmd" in
+        deploy|start|stop|restart|update|rollback|restore|bbr|geo-update|self-install|self-update) return 0 ;;
+        backup)   [[ "$arg" != "cron-status" ]] ;;
+        settings) [[ -n "$arg" && "$arg" != "show" ]] ;;
+        certs)    [[ "$arg" != "list" ]] ;;
+        firewall) [[ "$arg" != "status" ]] ;;
+        proxy)    case "$arg" in status|verify|check-redirect|protected-paths) return 1 ;; *) return 0 ;; esac ;;
+        webpanel) case "$arg" in status|logs) return 1 ;; *) return 0 ;; esac ;;
+        inbounds) case "$arg" in sync-proxy|sync-fw) return 0 ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
 }
 
 # ─── SSH Multiplexing & Execution Helpers ───────────────────────────────────
@@ -1713,7 +1785,7 @@ load_probe_conf() {
                     PROBE_REDIRECT_STATUS)    [[ "$val" =~ ^(301|302|307)$ ]] && PROBE_REDIRECT_STATUS="$val" ;;
                     PROBE_FALLBACK_MODE)      [[ "$val" =~ ^(decoy|secondary_url|not_found)$ ]] && PROBE_FALLBACK_MODE="$val" ;;
                     PROBE_FALLBACK_URL)       [[ -z "$val" ]] && PROBE_FALLBACK_URL="" || { validate_redirect_url "$val" && PROBE_FALLBACK_URL="$val"; } ;;
-                    PROBE_CHECK_INTERVAL)     [[ "$val" =~ ^[0-9]+$ ]] && (( 10#$val >= 15 && 10#$val <= 3600 )) && PROBE_CHECK_INTERVAL="$((10#$val))" ;;
+                    PROBE_CHECK_INTERVAL)     validate_uint_range "$val" 15 3600 && PROBE_CHECK_INTERVAL="$((10#$val))" ;;
                     PROBE_DETECT_SCANNERS)    [[ "$val" == "true" ]] && PROBE_DETECT_SCANNERS=true || PROBE_DETECT_SCANNERS=false ;;
                     PROBE_DETECT_CRAWLERS)    [[ "$val" == "true" ]] && PROBE_DETECT_CRAWLERS=true || PROBE_DETECT_CRAWLERS=false ;;
                     PROBE_DETECT_CLI)         [[ "$val" == "true" ]] && PROBE_DETECT_CLI=true || PROBE_DETECT_CLI=false ;;
@@ -1802,7 +1874,7 @@ load_webpanel_conf() {
                 WEBPANEL_PORT)         validate_port "$val" && WEBPANEL_PORT="$val" ;;
                 WEBPANEL_PATH)         validate_webpath "$val" && WEBPANEL_PATH=$(_normalize_webpath "$val") ;;
                 WEBPANEL_USER)         [[ "$val" =~ ^[a-zA-Z0-9._-]{1,64}$ ]] && WEBPANEL_USER="$val" ;;
-                WEBPANEL_SESSION_IDLE) [[ "$val" =~ ^[0-9]+$ ]] && (( 10#$val >= 5 && 10#$val <= 1440 )) && WEBPANEL_SESSION_IDLE="$((10#$val))" ;;
+                WEBPANEL_SESSION_IDLE) validate_uint_range "$val" 5 1440 && WEBPANEL_SESSION_IDLE="$((10#$val))" ;;
                 WEBPANEL_BIND)         [[ "$val" == "127.0.0.1" || "$val" == "::1" ]] && WEBPANEL_BIND="$val" ;;
                 WEBPANEL_DOMAIN)       validate_domain "$val" && WEBPANEL_DOMAIN="$val" ;;
             esac
@@ -1839,6 +1911,8 @@ _semver_parse() {
     raw="${raw%%-*}"
     raw="${raw%%+*}"
     if [[ "$raw" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?$ ]]; then
+        # Reject absurd components before arithmetic (overflow guard, B-20).
+        [[ ${#BASH_REMATCH[1]} -le 9 && ${#BASH_REMATCH[2]} -le 9 && ${#BASH_REMATCH[4]} -le 9 ]] || return 1
         printf '%d %d %d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[4]:-0}))"
         return 0
     fi
@@ -2187,11 +2261,21 @@ _parse_panel_outputs() {
 
         val=$(printf '%s\n' "$clean_show" | awk '/^[[:space:]]*webBasePath[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
         if [[ -n "$val" ]]; then
-            PANEL_PATH=$(_normalize_webpath "$val")
+            local norm_path
+            norm_path=$(_normalize_webpath "$val")
+            if validate_webpath "$norm_path"; then
+                PANEL_PATH="$norm_path"
+            else
+                # Fail closed: never let a DB/setting-supplied path flow into
+                # generated configs (Caddyfile injection, B-01).
+                warn "Ignoring invalid webBasePath from panel settings (keeping ${PANEL_PATH}); fix it in the panel."
+            fi
         fi
 
         val=$(printf '%s\n' "$clean_show" | awk '/^[[:space:]]*username[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' | tr -d '\r ')
-        [[ -n "$val" ]] && PANEL_USER="$val"
+        if [[ -n "$val" && ${#val} -le 64 ]] && ! has_control_chars "$val"; then
+            PANEL_USER="$val"
+        fi
 
         val=$(printf '%s\n' "$clean_show" | awk '/^[[:space:]]*hasDefaultCredential[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' | tr -d '\r ')
         [[ -n "$val" ]] && PANEL_HAS_DEFAULT="$val"
@@ -2271,9 +2355,15 @@ get_panel_info() {
             db_v="${line#*$'\t'}"
             db_v="${db_v%$'\r'}"
             case "$db_k" in
-                webDomain)       PANEL_DOMAIN="$db_v" ;;
-                twoFactorEnable) PANEL_2FA="$db_v" ;;
-                sessionMaxAge)   PANEL_SESSION_AGE="$db_v" ;;
+                webDomain)
+                    if [[ -z "$db_v" ]] || validate_domain "$db_v"; then
+                        PANEL_DOMAIN="$db_v"
+                    else
+                        warn "Ignoring invalid webDomain from database."
+                    fi
+                    ;;
+                twoFactorEnable) [[ "$db_v" == "true" || "$db_v" == "false" ]] && PANEL_2FA="$db_v" ;;
+                sessionMaxAge)   validate_uint_range "$db_v" 0 10080 && PANEL_SESSION_AGE="$db_v" ;;
                 webListen)
                     if [[ -z "$PANEL_LISTEN" && -n "$db_v" ]] && validate_listen_ip "$db_v"; then
                         PANEL_LISTEN="$db_v"
@@ -2283,21 +2373,59 @@ get_panel_info() {
                     [[ -z "$out" ]] && validate_port "$db_v" && PANEL_PORT="$db_v"
                     ;;
                 webBasePath)
-                    [[ -z "$out" && -n "$db_v" ]] && PANEL_PATH=$(_normalize_webpath "$db_v")
+                    if [[ -z "$out" && -n "$db_v" ]]; then
+                        local db_norm_path
+                        db_norm_path=$(_normalize_webpath "$db_v")
+                        if validate_webpath "$db_norm_path"; then
+                            PANEL_PATH="$db_norm_path"
+                        else
+                            warn "Ignoring invalid webBasePath from database (keeping ${PANEL_PATH}); fix it in the panel."
+                        fi
+                    fi
                     ;;
                 webCertFile)
                     [[ -z "$out" && -n "$db_v" ]] && PANEL_PROTO="https"
                     ;;
-                subEnable)     SUB_ENABLE_DB="$db_v" ;;
-                subListen)     SUB_LISTEN_DB="$db_v" ;;
-                subDomain)     SUB_DOMAIN_DB="$db_v" ;;
-                subPort)       SUB_PORT_DB="$db_v" ;;
-                subPath)       SUB_PATH_DB="$db_v" ;;
-                subJsonEnable) SUB_JSON_ENABLE_DB="$db_v" ;;
-                subJsonPath)   SUB_JSON_PATH_DB="$db_v" ;;
+                subEnable)     [[ "$db_v" == "true" || "$db_v" == "false" ]] && SUB_ENABLE_DB="$db_v" ;;
+                subListen)
+                    if [[ -z "$db_v" ]] || validate_listen_ip "$db_v"; then
+                        SUB_LISTEN_DB="$db_v"
+                    fi
+                    ;;
+                subDomain)
+                    if [[ -z "$db_v" ]] || validate_domain "$db_v"; then
+                        SUB_DOMAIN_DB="$db_v"
+                    else
+                        warn "Ignoring invalid subDomain from database."
+                    fi
+                    ;;
+                subPort)       validate_port "$db_v" && SUB_PORT_DB="$db_v" ;;
+                subPath)
+                    if [[ -n "$db_v" ]]; then
+                        local db_sub_norm
+                        db_sub_norm=$(_normalize_webpath "$db_v")
+                        if validate_webpath "$db_sub_norm"; then
+                            SUB_PATH_DB="$db_sub_norm"
+                        else
+                            warn "Ignoring invalid subPath from database."
+                        fi
+                    fi
+                    ;;
+                subJsonEnable) [[ "$db_v" == "true" || "$db_v" == "false" ]] && SUB_JSON_ENABLE_DB="$db_v" ;;
+                subJsonPath)
+                    if [[ -n "$db_v" ]]; then
+                        local db_json_norm
+                        db_json_norm=$(_normalize_webpath "$db_v")
+                        if validate_webpath "$db_json_norm"; then
+                            SUB_JSON_PATH_DB="$db_json_norm"
+                        else
+                            warn "Ignoring invalid subJsonPath from database."
+                        fi
+                    fi
+                    ;;
                 subURI)        SUB_URI_DB="$db_v" ;;
                 subJsonURI)    SUB_JSON_URI_DB="$db_v" ;;
-                subEncrypt)    SUB_ENCRYPT_DB="$db_v" ;;
+                subEncrypt)    [[ "$db_v" == "true" || "$db_v" == "false" ]] && SUB_ENCRYPT_DB="$db_v" ;;
                 subCertFile)   SUB_CERT_DB="$db_v" ;;
                 subKeyFile)    SUB_KEY_DB="$db_v" ;;
             esac
@@ -2739,11 +2867,12 @@ _sync_caddy_if_active() {
     fi
 
     local cf="$INSTALL_DIR/caddy/Caddyfile"
-    local cf_bak="$INSTALL_DIR/caddy/Caddyfile.bak"
+    local cf_bak
+    cf_bak=$(_unique_sibling_path "$cf")
     local had_cf=false
     if run_q "test -f $(quote_sh "$cf")"; then
         had_cf=true
-        run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak") && chmod 644 $(quote_sh "$cf_bak")" || true
+        run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak") && chmod 644 $(quote_sh "$cf_bak")" || return 1
     fi
 
     if ! generate_caddyfile "$PROXY_DOMAIN" "$PROXY_PORT" "$PROXY_EMAIL" "$p_port" "$p_path" \
@@ -2765,6 +2894,8 @@ _sync_caddy_if_active() {
             if $had_cf; then
                 run_q "mv -f $(quote_sh "$cf_bak") $(quote_sh "$cf")" || true
                 _caddy_reload >/dev/null 2>&1 || true
+            else
+                run_q "rm -f $(quote_sh "$cf")" || true
             fi
             report_diagnostic "ERROR" "caddy_reload" \
                 "Caddy rejected the regenerated configuration and was rolled back" \
@@ -3086,7 +3217,7 @@ configure_panel_security() {
     local new_age
     read -rp "  Session timeout in minutes (5-10080, recommended 60) [${PANEL_SESSION_AGE:-60}]: " new_age
     if [[ -n "$new_age" ]]; then
-        if ! [[ "$new_age" =~ ^[0-9]+$ ]] || (( 10#$new_age < 5 || 10#$new_age > 10080 )); then
+        if ! validate_uint_range "$new_age" 5 10080; then
             error "Invalid session timeout (must be 5..10080 minutes)"
             return 1
         fi
@@ -3268,7 +3399,7 @@ settings_cli_dispatch() {
             get_panel_info || true
             local new_age="${1:-keep}" new_wdom="${2:-keep}" changed=false
             if [[ "$new_age" != "keep" && -n "$new_age" ]]; then
-                if ! [[ "$new_age" =~ ^[0-9]+$ ]] || (( 10#$new_age < 5 || 10#$new_age > 10080 )); then
+                if ! validate_uint_range "$new_age" 5 10080; then
                     error "Invalid session timeout (must be 5..10080 minutes)"
                     return 1
                 fi
@@ -3608,8 +3739,11 @@ generate_compose() {
     local tag="${2:-latest}"
     local pg_user="${3:-xui}"
     local pg_pass="${4:-}"
+    local pg_db="${5:-xui}"
 
     validate_tag "$tag" || tag="latest"
+    validate_pg_ident "$pg_user" || pg_user="xui"
+    validate_pg_ident "$pg_db" || pg_db="xui"
 
     local xui_env_file=""
     local xui_db_env=""
@@ -3626,8 +3760,8 @@ $(_caddy_service_block)"
     if [[ "$db_type" == "postgres" ]]; then
         local enc_pass
         enc_pass=$(urlencode "$pg_pass")
-        env_content=$(printf 'POSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=xui\nXUI_DB_DSN=postgres://%s:%s@127.0.0.1:5432/xui?sslmode=disable\n' \
-            "$pg_user" "$pg_pass" "$pg_user" "$enc_pass")
+        env_content=$(printf 'POSTGRES_USER=%s\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=%s\nXUI_DB_DSN=postgres://%s:%s@127.0.0.1:5432/%s?sslmode=disable\n' \
+            "$pg_user" "$pg_pass" "$pg_db" "$pg_user" "$enc_pass" "$pg_db")
         xui_env_file="
     env_file:
       - .env"
@@ -3695,20 +3829,30 @@ YAML
 
     run "mkdir -p $(quote_sh "$INSTALL_DIR")" || return 1
 
+    # Atomic unique-temp writes: never truncate compose.yaml/.env in place.
+    local env_tmp compose_tmp
+    env_tmp=$(_unique_sibling_path "$INSTALL_DIR/.env")
+    compose_tmp=$(_unique_sibling_path "$INSTALL_DIR/compose.yaml")
     if [[ -n "$env_content" ]]; then
         if $REMOTE; then
-            printf '%s' "$env_content" | ssh_cmd "umask 077 && cat > $(quote_sh "$INSTALL_DIR/.env") && chmod 600 $(quote_sh "$INSTALL_DIR/.env")"
+            printf '%s' "$env_content" | ssh_cmd "umask 077 && cat > $(quote_sh "$env_tmp") && chmod 600 $(quote_sh "$env_tmp") && mv $(quote_sh "$env_tmp") $(quote_sh "$INSTALL_DIR/.env")" || {
+                run_q "rm -f $(quote_sh "$env_tmp")" || true
+                return 1
+            }
         else
-            ( umask 077; printf '%s' "$env_content" > "$INSTALL_DIR/.env" )
-            chmod 600 "$INSTALL_DIR/.env"
+            ( umask 077; printf '%s' "$env_content" > "$env_tmp" ) || { rm -f "$env_tmp"; return 1; }
+            chmod 600 "$env_tmp" && mv "$env_tmp" "$INSTALL_DIR/.env" || { rm -f "$env_tmp"; return 1; }
         fi
     fi
 
     if $REMOTE; then
-        printf '%s\n' "$compose_content" | ssh_cmd "umask 077 && cat > $(quote_sh "$INSTALL_DIR/compose.yaml") && chmod 600 $(quote_sh "$INSTALL_DIR/compose.yaml")"
+        printf '%s\n' "$compose_content" | ssh_cmd "umask 077 && cat > $(quote_sh "$compose_tmp") && chmod 600 $(quote_sh "$compose_tmp") && mv $(quote_sh "$compose_tmp") $(quote_sh "$INSTALL_DIR/compose.yaml")" || {
+            run_q "rm -f $(quote_sh "$compose_tmp")" || true
+            return 1
+        }
     else
-        ( umask 077; printf '%s\n' "$compose_content" > "$INSTALL_DIR/compose.yaml" )
-        chmod 600 "$INSTALL_DIR/compose.yaml"
+        ( umask 077; printf '%s\n' "$compose_content" > "$compose_tmp" ) || { rm -f "$compose_tmp"; return 1; }
+        chmod 600 "$compose_tmp" && mv "$compose_tmp" "$INSTALL_DIR/compose.yaml" || { rm -f "$compose_tmp"; return 1; }
     fi
 }
 
@@ -3801,7 +3945,7 @@ apply_version() {
     local q_cfg q_bak q_tmp
     q_cfg=$(quote_sh "$INSTALL_DIR/compose.yaml")
     q_bak=$(quote_sh "$INSTALL_DIR/compose.yaml.bak")
-    q_tmp=$(quote_sh "$INSTALL_DIR/compose.yaml.tmp")
+    q_tmp=$(quote_sh "$(_unique_sibling_path "$INSTALL_DIR/compose.yaml")")
 
     log_stage "update" "snapshot" "Creating pre-update configuration & data snapshot..."
     run "(umask 077 && cp $q_cfg $q_bak && chmod 600 $q_bak)" || { error "Failed to backup compose.yaml"; return 1; }
@@ -3855,7 +3999,7 @@ post_deploy_harden() {
         fi
         sleep 1
     done
-    $wait_ok || { warn "Container still initializing; use 'Panel settings & security' later to harden."; return 0; }
+    $wait_ok || { warn "Container still initializing; use 'Panel settings & security' later to harden."; return 1; }
 
     echo ""
     confirm "Harden panel now? (customize port, Web Base Path, and admin credentials)" || return 0
@@ -3925,7 +4069,7 @@ post_deploy_harden() {
     if (( hard_rc != 0 )) || printf '%s' "$hard_out" | grep -qiE '(failed|error)'; then
         h_pass=""
         warn "Could not apply settings automatically"
-        return 0
+        return 1
     fi
 
     xui_db_set "sessionMaxAge" "60" >/dev/null 2>&1 || true
@@ -3950,7 +4094,9 @@ post_deploy_harden() {
 
 deploy() {
     local req_db="${1:-}" req_pg_user="${2:-}"
+    local was_deployed=false
     if is_deployed; then
+        was_deployed=true
         warn "Already deployed at $INSTALL_DIR"
         confirm "Redeploy (overwrite compose.yaml)?" || return 0
     fi
@@ -3974,7 +4120,7 @@ deploy() {
         esac
     fi
 
-    local pg_user="${req_pg_user:-xui}" pg_pass="" pg_auto=false
+    local pg_user="${req_pg_user:-xui}" pg_pass="" pg_auto=false pg_db="xui" pg_preserved=false
     if [[ "$db_type" == "postgres" ]]; then
         if [[ -z "$req_pg_user" ]] && $INTERACTIVE; then
             echo ""
@@ -3998,13 +4144,84 @@ deploy() {
         fi
     fi
 
+    # Preserve existing Postgres credentials when pgdata already exists:
+    # generating a new password would permanently break DB auth (B-05).
+    if [[ "$db_type" == "postgres" ]] && run_q "test -d $(quote_sh "$INSTALL_DIR/pgdata")" \
+        && run_q "test -n \"\$(ls -A $(quote_sh "$INSTALL_DIR/pgdata") 2>/dev/null)\""; then
+        local existing_pg_user="" existing_pg_db="" existing_pg_pass=""
+        existing_pg_user=$(run_out "awk -F= '/^POSTGRES_USER=/{sub(/^[^=]*=/,\"\"); print; exit}' $(quote_sh "$INSTALL_DIR/.env")" || true)
+        existing_pg_db=$(run_out "awk -F= '/^POSTGRES_DB=/{sub(/^[^=]*=/,\"\"); print; exit}' $(quote_sh "$INSTALL_DIR/.env")" || true)
+        existing_pg_pass=$(run_out "awk -F= '/^POSTGRES_PASSWORD=/{sub(/^[^=]*=/,\"\"); print; exit}' $(quote_sh "$INSTALL_DIR/.env")" || true)
+        existing_pg_user="${existing_pg_user%$'\r'}"
+        existing_pg_db="${existing_pg_db%$'\r'}"
+        existing_pg_pass="${existing_pg_pass%$'\r'}"
+        if [[ -z "$existing_pg_pass" ]]; then
+            pg_pass=""
+            error "Existing pgdata found but no POSTGRES_PASSWORD in $INSTALL_DIR/.env; refusing to generate a mismatched password. Restore .env or remove pgdata manually."
+            return 1
+        fi
+        if [[ -n "$req_pg_user" && -n "$existing_pg_user" && "$req_pg_user" != "$existing_pg_user" ]]; then
+            pg_pass=""; existing_pg_pass=""
+            error "Existing pgdata was initialised for Postgres user '$existing_pg_user', not '$req_pg_user'; refusing to redeploy with a mismatched user."
+            return 1
+        fi
+        if ! $pg_auto && [[ -n "$pg_pass" && "$pg_pass" != "$existing_pg_pass" ]]; then
+            pg_pass=""; existing_pg_pass=""
+            error "Entered Postgres password does not match the existing pgdata password; refusing to redeploy (it would break database auth)."
+            return 1
+        fi
+        validate_pg_ident "$existing_pg_user" && pg_user="$existing_pg_user"
+        validate_pg_ident "$existing_pg_db" && pg_db="$existing_pg_db"
+        pg_pass="$existing_pg_pass"
+        existing_pg_pass=""
+        pg_auto=false
+        pg_preserved=true
+        info "Preserving existing Postgres credentials for existing pgdata."
+    fi
+    if [[ "$db_type" == "sqlite" ]] && run_q "test -d $(quote_sh "$INSTALL_DIR/pgdata")"; then
+        warn "Existing pgdata/ and .env will be left in place (not used by SQLite); remove them manually if no longer needed."
+    fi
+    if [[ "$db_type" == "postgres" ]] && ! $pg_preserved && run_q "test -f $(quote_sh "$INSTALL_DIR/db/x-ui.db")"; then
+        warn "Existing SQLite database will NOT be migrated to PostgreSQL automatically."
+    fi
+
     local latest_tag
     latest_tag=$(get_latest_version)
+    local deploy_cls
+    deploy_cls=$(xui_classify_version "$latest_tag")
+    if [[ "$deploy_cls" == "unsupported_legacy" || "$deploy_cls" == "unsupported_major" ]]; then
+        if ! $FORCE_COMPAT; then
+            pg_pass=""
+            error "Latest 3x-ui version '$latest_tag' ($deploy_cls) is outside the supported range; refusing to deploy (use --force-compat to override)."
+            return 1
+        fi
+        warn "Deploying unsupported 3x-ui version '$latest_tag' due to --force-compat."
+    elif [[ "$latest_tag" == "latest" ]]; then
+        warn "Deploying floating 'latest' image tag; compatibility could not be verified."
+    fi
+
+    # Back up existing compose.yaml/.env before redeploy overwrites them.
+    if $was_deployed; then
+        local redeploy_ts cfg_file cfg_bak
+        redeploy_ts=$(date +%Y%m%d_%H%M%S)
+        for cfg_file in "$INSTALL_DIR/compose.yaml" "$INSTALL_DIR/.env"; do
+            if run_q "test -f $(quote_sh "$cfg_file")"; then
+                cfg_bak="${cfg_file}.pre-redeploy.${redeploy_ts}.$$.$(generate_random_string 6)"
+                if run "cp -a $(quote_sh "$cfg_file") $(quote_sh "$cfg_bak") && chmod 600 $(quote_sh "$cfg_bak")"; then
+                    info "Backed up $cfg_file -> $cfg_bak"
+                else
+                    pg_pass=""
+                    error "Failed to back up $cfg_file before redeploy; aborting."
+                    return 1
+                fi
+            fi
+        done
+    fi
 
     run "mkdir -p $(quote_sh "$INSTALL_DIR/db") $(quote_sh "$INSTALL_DIR/cert") && chmod 700 $(quote_sh "$INSTALL_DIR/db") $(quote_sh "$INSTALL_DIR/cert")" || return 1
 
     info "Generating configuration for version $latest_tag..."
-    generate_compose "$db_type" "$latest_tag" "$pg_user" "$pg_pass" || { pg_pass=""; error "Failed to generate compose.yaml"; return 1; }
+    generate_compose "$db_type" "$latest_tag" "$pg_user" "$pg_pass" "$pg_db" || { pg_pass=""; error "Failed to generate compose.yaml"; return 1; }
 
     info "Pulling images..."
     compose pull || { pg_pass=""; error "Image pull failed"; return 1; }
@@ -4012,21 +4229,34 @@ deploy() {
     info "Starting containers..."
     compose up -d || { pg_pass=""; error "Container start failed"; return 1; }
 
-    $INTERACTIVE && post_deploy_harden
+    if $INTERACTIVE; then
+        post_deploy_harden || warn "Post-deploy hardening did not complete."
+    fi
     if $INTERACTIVE && is_running; then
         echo ""
         confirm "Set up Caddy reverse proxy now? (custom domain + HTTPS + camouflage + subs)" && setup_reverse_proxy || true
     fi
 
+    local verify_ok=true
+    verify_panel_loaded 12 || verify_ok=false
+    local verified_has_default="$PANEL_HAS_DEFAULT" verified_user="$PANEL_USER"
     get_panel_info || true
-    verify_panel_loaded 12 || true
+    # A transient introspection failure must not erase verified state.
+    if [[ -z "$PANEL_HAS_DEFAULT" && -n "$verified_has_default" ]]; then
+        PANEL_HAS_DEFAULT="$verified_has_default"
+        PANEL_USER="$verified_user"
+    fi
     local panel_ip url
     panel_ip=$(get_target_ip)
     url=$(format_panel_url "$panel_ip")
 
     invalidate_status
     echo ""
-    success "Deployed successfully!"
+    if $verify_ok; then
+        success "Deployed successfully!"
+    else
+        error "Deployment finished but panel verification FAILED (status=${PANEL_LOAD_STATUS:-unknown})."
+    fi
     echo -e "  Dir       : ${BOLD}$INSTALL_DIR${NC}"
     echo -e "  Version   : ${BOLD}$latest_tag${NC}"
     echo -e "  Database  : ${BOLD}$db_type${NC}"
@@ -4041,10 +4271,34 @@ deploy() {
         echo -e "  Backend   : ${PANEL_LISTEN:-127.0.0.1}:${PANEL_PORT}${PANEL_PATH}"
         [[ -n "$PROXY_SUB_URL" ]] && echo -e "  Subs URL  : ${BOLD}${PROXY_SUB_URL}${NC}"
     fi
+    local default_creds=false
     if [[ "$PANEL_HAS_DEFAULT" == "true" ]]; then
-        echo -e "  ${YELLOW}Credentials: admin / admin (change immediately!)${NC}"
+        default_creds=true
+    elif [[ -z "$PANEL_HAS_DEFAULT" && "$PANEL_USER" == "admin" ]] && ! $was_deployed; then
+        # Fresh deploy where default-credential state could not be confirmed.
+        default_creds=true
+    fi
+    if $default_creds; then
+        echo ""
+        critical "=============================================================="
+        critical "DEFAULT CREDENTIALS ACTIVE: panel login is admin / admin"
+        critical "Anyone who can reach this panel can take it over."
+        critical "Harden now: manage.sh settings (reset credentials, set a"
+        critical "random Web Base Path), or set up the Caddy reverse proxy."
+        critical "=============================================================="
     fi
     echo ""
+    if ! $verify_ok; then
+        return 1
+    fi
+    if $default_creds && ! $ALLOW_DEFAULT_CREDS; then
+        error "Refusing to report success while default credentials remain. Harden the panel, or explicitly opt out with --allow-default-credentials / XUI_ALLOW_DEFAULT_CREDENTIALS=1."
+        return 1
+    fi
+    if $default_creds && $ALLOW_DEFAULT_CREDS; then
+        warn "Continuing with default credentials because --allow-default-credentials / XUI_ALLOW_DEFAULT_CREDENTIALS=1 was given."
+    fi
+    return 0
 }
 
 update_panel_latest() {
@@ -4302,14 +4556,20 @@ _perform_backup() {
     is_deployed || { error "Not deployed"; return 1; }
     get_pg_env
 
-    local ts stage_name archive q_inst q_bdir q_arch q_stage
+    local ts stage_name archive archive_tmp sqlite_tmp pg_expected=false
+    local q_inst q_bdir q_arch q_arch_tmp q_stage
     ts=$(date +%Y%m%d_%H%M%S)
-    stage_name="${prefix}_${ts}"
+    # Unique suffix: same-second/concurrent backups must not overwrite (B-03/B-06).
+    stage_name="${prefix}_${ts}_$$_$(generate_random_string 6)"
     archive="$BACKUP_DIR/${stage_name}.tar.gz"
+    archive_tmp=$(_unique_sibling_path "$archive")
+    sqlite_tmp=".x-ui.db.backup.$$.$(generate_random_string 8)"
+    _is_postgres_backend && pg_expected=true
 
     q_inst=$(quote_sh "$INSTALL_DIR")
     q_bdir=$(quote_sh "$BACKUP_DIR")
     q_arch=$(quote_sh "$archive")
+    q_arch_tmp=$(quote_sh "$archive_tmp")
 
     run "mkdir -p $q_bdir && chmod 700 $q_bdir" || { error "Failed to create backup directory"; return 1; }
 
@@ -4332,17 +4592,36 @@ chmod 700 $q_stage
 
 if [ -d $q_inst/db ]; then
     cp -a $q_inst/db $q_stage/db
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_app$' && docker exec 3xui_app sh -c 'command -v sqlite3 >/dev/null 2>&1' 2>/dev/null; then
-        if [ -f $q_inst/db/x-ui.db ]; then
-            docker exec 3xui_app sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '/etc/x-ui/.x-ui.db.backup'" 2>/dev/null || true
-            if [ -f $q_inst/db/.x-ui.db.backup ]; then
-                mv -f $q_inst/db/.x-ui.db.backup $q_stage/db/x-ui.db
-                rm -f $q_stage/db/x-ui.db-wal $q_stage/db/x-ui.db-shm
+    if [ -f $q_inst/db/x-ui.db ]; then
+        sqlite_backed_up=false
+        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_app$' && docker exec 3xui_app sh -c 'command -v sqlite3 >/dev/null 2>&1' 2>/dev/null; then
+            # A failed .backup is a failed backup: never swallow it, and
+            # never delete WAL/SHM unless the online backup succeeded.
+            docker exec 3xui_app sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '/etc/x-ui/${sqlite_tmp}'" || {
+                rm -f $q_inst/db/${sqlite_tmp}
+                echo "SQLite online backup failed" >&2
+                exit 1
+            }
+            if [ ! -s $q_inst/db/${sqlite_tmp} ]; then
+                rm -f $q_inst/db/${sqlite_tmp}
+                echo "SQLite online backup produced no file" >&2
+                exit 1
             fi
+            mv -f $q_inst/db/${sqlite_tmp} $q_stage/db/x-ui.db
+            rm -f $q_stage/db/x-ui.db-wal $q_stage/db/x-ui.db-shm
+            sqlite_backed_up=true
+        elif command -v sqlite3 >/dev/null 2>&1; then
+            sqlite3 -cmd '.timeout 5000' $q_inst/db/x-ui.db $(quote_sh ".backup '${b_dst_sql}'")
+            if [ ! -s $q_stage/db/x-ui.db ]; then
+                echo "SQLite online backup produced an empty file" >&2
+                exit 1
+            fi
+            rm -f $q_stage/db/x-ui.db-wal $q_stage/db/x-ui.db-shm
+            sqlite_backed_up=true
         fi
-    elif command -v sqlite3 >/dev/null 2>&1 && [ -f $q_inst/db/x-ui.db ]; then
-        sqlite3 -cmd '.timeout 5000' $q_inst/db/x-ui.db $(quote_sh ".backup '${b_dst_sql}'") 2>/dev/null || true
-        rm -f $q_stage/db/x-ui.db-wal $q_stage/db/x-ui.db-shm
+        if [ "\$sqlite_backed_up" != "true" ]; then
+            echo "Warning: sqlite3 unavailable; backing up live DB files including WAL/SHM" >&2
+        fi
     fi
 fi
 
@@ -4356,21 +4635,51 @@ fi
 [ -f $q_inst/compose.yaml ] && cp -a $q_inst/compose.yaml $q_stage/compose.yaml
 [ -f $q_inst/.env ] && cp -a $q_inst/.env $q_stage/.env
 
+pg_dumped=false
 if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_postgres$'; then
-    docker exec 3xui_postgres pg_dump -U $(quote_sh "$PG_USER") $(quote_sh "$PG_DB") > $q_stage/postgres_dump.sql 2>/dev/null || true
+    # A failed/empty pg_dump is a failed backup (B-03).
+    docker exec 3xui_postgres pg_dump -U $(quote_sh "$PG_USER") $(quote_sh "$PG_DB") > $q_stage/postgres_dump.sql
+    if [ ! -s $q_stage/postgres_dump.sql ]; then
+        echo "pg_dump produced an empty dump" >&2
+        exit 1
+    fi
+    pg_dumped=true
+elif [ "${pg_expected}" = "true" ] && [ ! -d $q_inst/pgdata ]; then
+    echo "PostgreSQL backend configured but container is not running and no pgdata exists; cannot back up database" >&2
+    exit 1
 fi
-[ -d $q_inst/pgdata ] && cp -a $q_inst/pgdata $q_stage/pgdata
+# Physical pgdata copy only when Postgres is stopped (consistent) or no
+# logical dump was taken; never copy it live alongside a dump.
+if [ "\$pg_dumped" != "true" ] && [ -d $q_inst/pgdata ]; then
+    cp -a $q_inst/pgdata $q_stage/pgdata
+fi
 
-tar -czf $q_arch -C $(quote_sh "$stage_parent") $(quote_sh "$stage_name")
-chmod 600 $q_arch
+tar -czf $q_arch_tmp -C $(quote_sh "$stage_parent") $(quote_sh "$stage_name")
+if [ ! -s $q_arch_tmp ]; then
+    echo "Backup archive was not created" >&2
+    exit 1
+fi
+tar -tzf $q_arch_tmp >/dev/null
+chmod 600 $q_arch_tmp
+mv $q_arch_tmp $q_arch
 EOF
 )
 
     local rc=0
     run "$backup_script" || rc=1
     run_q "rm -rf $(quote_sh "$stage_parent")" || true
+    run_q "rm -f $(quote_sh "$archive_tmp")" || true
 
-    (( rc != 0 )) && { error "Backup failed"; return 1; }
+    if (( rc != 0 )); then
+        error "Backup failed; no archive was kept and no old backups were pruned"
+        return 1
+    fi
+    # Verify the finished archive before reporting success (B-03).
+    if ! run_q "test -s $(quote_sh "$archive")" || ! run_q "tar -tzf $(quote_sh "$archive") >/dev/null"; then
+        run_q "rm -f $(quote_sh "$archive")" || true
+        error "Backup archive verification failed; removed incomplete archive"
+        return 1
+    fi
     LAST_BACKUP_ARCHIVE="$archive"
     success "Saved: $archive"
 }
@@ -4410,6 +4719,14 @@ _validate_tar_archive() {
     local tz_out tv_out entry
     tz_out=$(run_out "tar -tzf $q_arch") || return 1
     [[ -n "$tz_out" ]] || return 1
+    local member_count
+    member_count=$(printf '%s\n' "$tz_out" | wc -l | tr -d ' ')
+    if validate_uint_range "$member_count" 1 200000; then
+        :
+    else
+        error "Backup archive has too many members ($member_count)"
+        return 1
+    fi
     while IFS= read -r entry; do
         [[ -z "$entry" ]] && continue
         if [[ "$entry" == /* ]] || [[ "$entry" =~ (^|/)\.\.(/|$) ]]; then
@@ -4425,6 +4742,106 @@ _validate_tar_archive() {
         fi
     done <<< "$tv_out"
     return 0
+}
+
+# Inspect a compose.yaml extracted from a backup archive (B-02). A backup is
+# a root-equivalent artifact: flag settings that grant host-level access.
+# Returns 0 when no dangerous setting is found, 1 (with findings printed)
+# otherwise. This is a conservative line-based check, not a YAML parser;
+# anything it cannot prove safe in the categories below is flagged for
+# explicit operator confirmation by the caller.
+_validate_restored_compose_content() {
+    local content="${1-}"
+    local findings=0 line trimmed low indent_str indent
+    local in_cap_add=false cap_add_indent=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        indent_str="${line%%[! ]*}"
+        indent=${#indent_str}
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+        low=$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')
+        low="${low%% #*}"
+
+        if $in_cap_add; then
+            if [[ "$trimmed" == -* && $indent -gt $cap_add_indent ]]; then
+                case "$low" in
+                    *sys_admin*|*"- all"*|*"- 'all'"*|*'- "all"'*)
+                        warn "Dangerous compose setting: cap_add grants broad capabilities ($trimmed)"
+                        findings=$(( findings + 1 ))
+                        ;;
+                esac
+            elif [[ $indent -le $cap_add_indent ]]; then
+                in_cap_add=false
+            fi
+        fi
+        if [[ "$low" =~ ^cap_add[[:space:]]*: ]]; then
+            in_cap_add=true
+            cap_add_indent=$indent
+            case "$low" in
+                *sys_admin*|*"[all]"*|*"['all']"*|*'["all"]'*)
+                    warn "Dangerous compose setting: cap_add grants broad capabilities ($trimmed)"
+                    findings=$(( findings + 1 ))
+                    ;;
+            esac
+        fi
+
+        if [[ "$low" =~ ^privileged[[:space:]]*:[[:space:]]*\"?true ]]; then
+            warn "Dangerous compose setting: privileged: true"
+            findings=$(( findings + 1 ))
+        fi
+        if [[ "$low" =~ ^(network_mode|pid|ipc|userns_mode|cgroup)[[:space:]]*:[[:space:]]*\"?host ]]; then
+            warn "Dangerous compose setting: host namespace sharing ($trimmed)"
+            findings=$(( findings + 1 ))
+        fi
+        if [[ "$low" =~ ^devices[[:space:]]*: ]] || [[ "$low" =~ ^volumes_from[[:space:]]*: ]]; then
+            warn "Dangerous compose setting: device/volume inheritance ($trimmed)"
+            findings=$(( findings + 1 ))
+        fi
+        case "$low" in
+            *docker.sock*)
+                warn "Dangerous compose setting: Docker socket access ($trimmed)"
+                findings=$(( findings + 1 ))
+                ;;
+            *apparmor:unconfined*|*seccomp:unconfined*)
+                warn "Dangerous compose setting: unconfined security profile ($trimmed)"
+                findings=$(( findings + 1 ))
+                ;;
+        esac
+
+        # Bind-mount sources: short syntax list items and long-syntax source:.
+        local src=""
+        if [[ "$low" =~ ^source[[:space:]]*:[[:space:]]*(.+)$ ]]; then
+            src="${BASH_REMATCH[1]}"
+        elif [[ "$trimmed" == "- "* && "$trimmed" == *":/"* ]]; then
+            src="${trimmed#- }"
+            src="${src%%:/*}"
+            # Windows-style or port mappings have no leading slash in src.
+            if [[ "$src" != /* && "$src" != .* && "$src" != \$* && "$src" != *"/"* ]]; then
+                src=""
+            fi
+        fi
+        if [[ -n "$src" ]]; then
+            src="${src%\"}"; src="${src#\"}"; src="${src%\'}"; src="${src#\'}"
+            src="${src%/}"
+            [[ -z "$src" ]] && src="/"
+            if [[ "$src" == *".."* || "$src" == "~"* || "$src" == *HOME* || "$src" == *":-/"* ]]; then
+                warn "Dangerous compose setting: bind mount escapes install dir ($trimmed)"
+                findings=$(( findings + 1 ))
+            elif [[ "$src" == /* && "$src" != "$INSTALL_DIR" && "$src" != "$INSTALL_DIR"/* ]]; then
+                warn "Dangerous compose setting: host bind mount outside install dir ($trimmed)"
+                findings=$(( findings + 1 ))
+            fi
+        fi
+        # Flow-style volumes: ["/:/host", '/etc:/etc']
+        if [[ "$low" =~ ^volumes[[:space:]]*:.*\[ ]]; then
+            if [[ "$trimmed" =~ [\"\']/(etc|root|home|var|usr|bin|sbin|proc|sys|dev|boot|lib|opt|srv|run)(/|:|[\"\']) ]] \
+                || [[ "$trimmed" =~ [\"\']/: ]]; then
+                warn "Dangerous compose setting: host bind mount in flow-style volumes ($trimmed)"
+                findings=$(( findings + 1 ))
+            fi
+        fi
+    done <<< "$content"
+    (( findings == 0 ))
 }
 
 restore_panel() {
@@ -4508,19 +4925,18 @@ restore_panel() {
         return 0
     }
 
-    # Safety snapshot before overwriting live installation.
+    # Safety snapshot before overwriting live installation. Failure aborts
+    # the restore: never replace live data without a way back (B-02).
+    local snapshot_archive=""
     if is_deployed; then
         info "Creating safety snapshot before restore..."
-        _perform_backup "pre_restore" || warn "Pre-restore safety backup failed; continuing anyway."
-    fi
-
-    detect_compose || true
-    local was_running=false
-    if is_deployed && [[ -n "$COMPOSE_CMD" ]]; then
-        if is_running || is_pg_running || is_caddy_running; then
-            was_running=true
-            compose down || warn "Failed to stop containers cleanly"
+        LAST_BACKUP_ARCHIVE=""
+        if ! _perform_backup "pre_restore"; then
+            [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+            error "Pre-restore safety snapshot failed; restore aborted, live data untouched."
+            return 1
         fi
+        snapshot_archive="$LAST_BACKUP_ARCHIVE"
     fi
 
     local tmp_dir
@@ -4531,27 +4947,84 @@ restore_panel() {
         return 1
     fi
 
+    # Extract and validate BEFORE stopping containers or touching live data.
+    # Safe extraction flags are mandatory; there is no unsafe fallback.
+    info "Extracting and validating $(basename "$chosen")..."
+    if ! run "chmod 700 $(quote_sh "$tmp_dir") && tar --no-same-owner --no-same-permissions -xzf $(quote_sh "$chosen") -C $(quote_sh "$tmp_dir")"; then
+        run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+        [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+        error "Restore extraction failed (safe tar extraction is required; refusing unsafe fallback). Live data untouched."
+        return 1
+    fi
+
+    local src="$tmp_dir"
+    if ! run_q "test -d $(quote_sh "$src/db")" && ! run_q "test -f $(quote_sh "$src/compose.yaml")"; then
+        local top_dirs top_count
+        top_dirs=$(run_out "find $(quote_sh "$tmp_dir") -mindepth 1 -maxdepth 1 -type d" || true)
+        top_count=$(printf '%s
+' "$top_dirs" | grep -c . || true)
+        if [[ "$top_count" == "1" ]]; then
+            src="$top_dirs"
+        else
+            run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+            [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+            error "Backup archive layout is ambiguous (expected one top-level directory); restore aborted."
+            return 1
+        fi
+    fi
+
+    local chk
+    for chk in "$src/compose.yaml" "$src/.env" "$src/caddy/proxy.conf" "$src/caddy/probe.conf" "$src/caddy/Caddyfile" "$src/webpanel/webpanel.conf" "$src/webpanel/auth.json" "$src/db/x-ui.db" "$src/postgres_dump.sql"; do
+        if run_q "test -L $(quote_sh "$chk")"; then
+            run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+            [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+            error "Refusing symlink inside backup: $chk"
+            return 1
+        fi
+    done
+
+    # Validate the restored compose.yaml before it can ever be started.
+    if run_q "test -f $(quote_sh "$src/compose.yaml")"; then
+        local restored_compose=""
+        restored_compose=$(run_out "cat $(quote_sh "$src/compose.yaml")" || true)
+        if [[ -z "$restored_compose" ]]; then
+            run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+            [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+            error "Restored compose.yaml is empty or unreadable; restore aborted."
+            return 1
+        fi
+        if ! _validate_restored_compose_content "$restored_compose"; then
+            warn "The backup's compose.yaml requests host-level access (see warnings above)."
+            warn "Only continue if you created this backup yourself and trust it completely."
+            if ! confirm "Restore anyway despite dangerous compose.yaml settings?"; then
+                run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+                [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+                info "Cancelled; live data untouched."
+                return 0
+            fi
+        fi
+    fi
+
+    detect_compose || true
+    local was_running=false
+    if is_deployed && [[ -n "$COMPOSE_CMD" ]]; then
+        if is_running || is_pg_running || is_caddy_running; then
+            was_running=true
+            if ! compose down; then
+                run_q "rm -rf $(quote_sh "$tmp_dir")" || true
+                [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")"
+                error "Failed to stop containers cleanly; restore aborted before replacing data."
+                return 1
+            fi
+        fi
+    fi
+
     info "Restoring $(basename "$chosen")..."
     local restore_script
     restore_script=$(cat <<EOF
 set -e
 umask 077
-chmod 700 $(quote_sh "$tmp_dir")
-(tar --no-same-owner --no-same-permissions -xzf $(quote_sh "$chosen") -C $(quote_sh "$tmp_dir") 2>/dev/null || tar -xzf $(quote_sh "$chosen") -C $(quote_sh "$tmp_dir"))
-
-src=$(quote_sh "$tmp_dir")
-if [ ! -d "\$src/db" ] && [ ! -f "\$src/compose.yaml" ]; then
-    sub=\$(find "\$src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-    [ -n "\$sub" ] && src="\$sub"
-fi
-
-for chk in "\$src/compose.yaml" "\$src/.env" "\$src/caddy/proxy.conf" "\$src/caddy/probe.conf" "\$src/caddy/Caddyfile" "\$src/webpanel/webpanel.conf" "\$src/webpanel/auth.json" "\$src/db/x-ui.db" "\$src/postgres_dump.sql"; do
-    if [ -L "\$chk" ]; then
-        echo "Refusing symlink inside backup: \$chk" >&2
-        exit 1
-    fi
-done
-
+src=$(quote_sh "$src")
 mkdir -p $(quote_sh "$INSTALL_DIR")
 if [ -d "\$src/db" ]; then
     rm -rf $(quote_sh "$INSTALL_DIR/db")
@@ -4603,8 +5076,17 @@ EOF
     run_q "rm -rf $(quote_sh "$tmp_dir")" || true
     [[ -n "$_cleanup_upload_dir" ]] && run_q "rm -rf $(quote_sh "$_cleanup_upload_dir")" || true
 
-    (( rc != 0 )) && { error "Restore failed"; return 1; }
+    if (( rc != 0 )); then
+        error "Restore failed while replacing data.${snapshot_archive:+ Pre-restore snapshot: $snapshot_archive}"
+        if $was_running; then
+            warn "Attempting to restart the previous stack..."
+            compose up -d || error "Restart of previous stack also failed; restore manually from ${snapshot_archive:-a backup}."
+        fi
+        invalidate_status
+        return 1
+    fi
 
+    local start_failed=false dump_failed=false
     if $was_running || confirm "Start containers now?"; then
         if detect_compose && compose up -d; then
             success "Containers started"
@@ -4612,24 +5094,40 @@ EOF
                 if is_pg_running; then
                     get_pg_env
                     info "Restoring PostgreSQL logical dump..."
-                    local i
+                    local i pg_ready=false
                     for (( i=0; i<15; i++ )); do
-                        run_q "docker exec 3xui_postgres pg_isready -U $(quote_sh "$PG_USER") -d $(quote_sh "$PG_DB")" && break
+                        if run_q "docker exec 3xui_postgres pg_isready -U $(quote_sh "$PG_USER") -d $(quote_sh "$PG_DB")"; then
+                            pg_ready=true
+                            break
+                        fi
                         sleep 1
                     done
-                    run "docker exec -i 3xui_postgres psql -v ON_ERROR_STOP=1 -U $(quote_sh "$PG_USER") -d $(quote_sh "$PG_DB") < $(quote_sh "$INSTALL_DIR/.restore_dump.sql") >/dev/null" \
-                        && success "PostgreSQL dump restored" \
-                        || warn "PostgreSQL dump restore encountered errors"
+                    if $pg_ready && run "docker exec -i 3xui_postgres psql -v ON_ERROR_STOP=1 -U $(quote_sh "$PG_USER") -d $(quote_sh "$PG_DB") < $(quote_sh "$INSTALL_DIR/.restore_dump.sql") >/dev/null"; then
+                        success "PostgreSQL dump restored"
+                        run_q "rm -f $(quote_sh "$INSTALL_DIR/.restore_dump.sql")" || true
+                    else
+                        error "PostgreSQL dump restore failed; dump kept at $INSTALL_DIR/.restore_dump.sql"
+                        dump_failed=true
+                    fi
+                else
+                    error "PostgreSQL container is not running; dump kept at $INSTALL_DIR/.restore_dump.sql for manual import"
+                    dump_failed=true
                 fi
-                run_q "rm -f $(quote_sh "$INSTALL_DIR/.restore_dump.sql")" || true
             fi
         else
-            warn "Restore OK but container start failed"
+            error "Restore applied but container start failed"
+            start_failed=true
         fi
     else
-        run_q "rm -f $(quote_sh "$INSTALL_DIR/.restore_dump.sql")" || true
+        if run_q "test -f $(quote_sh "$INSTALL_DIR/.restore_dump.sql")"; then
+            warn "Containers not started; PostgreSQL dump kept at $INSTALL_DIR/.restore_dump.sql for manual import after starting."
+        fi
     fi
     invalidate_status
+    if $start_failed || $dump_failed; then
+        error "Restore incomplete; see errors above.${snapshot_archive:+ Pre-restore snapshot: $snapshot_archive}"
+        return 1
+    fi
     success "Restore complete"
 }
 
@@ -4645,19 +5143,20 @@ prune_backups() {
     local keep
     read -rp "  Number of newest backups to keep [5]: " keep
     keep="${keep:-5}"
-    if ! [[ "$keep" =~ ^[0-9]+$ ]] || (( 10#$keep < 1 )); then
+    if ! validate_uint_range "$keep" 1 100000; then
         error "Must keep at least 1 backup"
         return 1
     fi
 
-    if (( total <= 10#$keep )); then
+    keep=$(( 10#$keep ))
+    if (( total <= keep )); then
         info "Only $total backups exist; nothing to delete."
         return 0
     fi
 
-    local to_delete=$(( total - 10#$keep ))
+    local to_delete=$(( total - keep ))
     confirm "Delete $to_delete older backup(s)?" || return 0
-    run "ls -1t $(quote_sh "$BACKUP_DIR")/*.tar.gz | tail -n +$(( 10#$keep + 1 )) | while IFS= read -r f; do rm -f \"\$f\"; done" || return 1
+    run "ls -1t $(quote_sh "$BACKUP_DIR")/*.tar.gz | tail -n +$(( keep + 1 )) | while IFS= read -r f; do rm -f \"\$f\"; done" || return 1
     success "Pruned $to_delete old backup(s)"
 }
 
@@ -4683,19 +5182,20 @@ _install_backup_cron() {
     local cron_file="/etc/cron.d/3xui-backup"
     local helper_script="/usr/local/bin/3xui-auto-backup.sh"
 
-    if ! [[ "$hour" =~ ^[0-9]+$ ]] || (( 10#$hour < 0 || 10#$hour > 23 )); then
+    if ! validate_uint_range "$hour" 0 23; then
         error "Invalid hour: $hour (must be 0-23)"
         return 1
     fi
-    if ! [[ "$keep" =~ ^[0-9]+$ ]] || (( 10#$keep < 1 || 10#$keep > 365 )); then
+    if ! validate_uint_range "$keep" 1 365; then
         error "Invalid retention count: $keep (must be 1-365)"
         return 1
     fi
 
     get_pg_env
-    local q_inst q_bdir
+    local q_inst q_bdir pg_expected=false
     q_inst=$(quote_sh "$INSTALL_DIR")
     q_bdir=$(quote_sh "$BACKUP_DIR")
+    _is_postgres_backend && pg_expected=true
 
     local script_body
     script_body=$(cat <<EOF
@@ -4707,39 +5207,75 @@ BACKUP_DIR=$q_bdir
 KEEP=$(( 10#$keep ))
 PG_USER=$(quote_sh "$PG_USER")
 PG_DB=$(quote_sh "$PG_DB")
+PG_EXPECTED=$(quote_sh "$pg_expected")
 
 [ -f "\$INSTALL_DIR/compose.yaml" ] || exit 0
 mkdir -p "\$BACKUP_DIR" && chmod 700 "\$BACKUP_DIR"
 ts=\$(date +%Y%m%d_%H%M%S)
+uniq="\$\$.\$(dd if=/dev/urandom bs=64 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-8)"
+stage_name="backup_\${ts}_\$uniq"
 stage_parent=\$(mktemp -d "\$BACKUP_DIR/.auto.\$ts.XXXXXX")
 trap 'rm -rf "\$stage_parent"' EXIT
-stage="\$stage_parent/backup_\$ts"
+stage="\$stage_parent/\$stage_name"
 mkdir -p "\$stage"
+archive="\$BACKUP_DIR/\$stage_name.tar.gz"
+archive_tmp="\$archive.tmp.\$uniq"
 
 if [ -d "\$INSTALL_DIR/db" ]; then
     cp -a "\$INSTALL_DIR/db" "\$stage/db"
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_app$' && docker exec 3xui_app sh -c 'command -v sqlite3 >/dev/null 2>&1' 2>/dev/null; then
-        if [ -f "\$INSTALL_DIR/db/x-ui.db" ]; then
-            docker exec 3xui_app sqlite3 /etc/x-ui/x-ui.db ".backup '/etc/x-ui/.x-ui.db.backup'" 2>/dev/null || true
-            if [ -f "\$INSTALL_DIR/db/.x-ui.db.backup" ]; then
-                mv -f "\$INSTALL_DIR/db/.x-ui.db.backup" "\$stage/db/x-ui.db"
-                rm -f "\$stage/db/x-ui.db-wal" "\$stage/db/x-ui.db-shm"
-            fi
+    if [ -f "\$INSTALL_DIR/db/x-ui.db" ]; then
+        sqlite_backed_up=false
+        sqlite_tmp=".x-ui.db.backup.\$uniq"
+        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_app$' && docker exec 3xui_app sh -c 'command -v sqlite3 >/dev/null 2>&1' 2>/dev/null; then
+            docker exec 3xui_app sqlite3 -cmd '.timeout 5000' /etc/x-ui/x-ui.db ".backup '/etc/x-ui/\$sqlite_tmp'" || {
+                rm -f "\$INSTALL_DIR/db/\$sqlite_tmp"
+                echo "SQLite online backup failed" >&2
+                exit 1
+            }
+            [ -s "\$INSTALL_DIR/db/\$sqlite_tmp" ] || { rm -f "\$INSTALL_DIR/db/\$sqlite_tmp"; echo "SQLite online backup produced no file" >&2; exit 1; }
+            mv -f "\$INSTALL_DIR/db/\$sqlite_tmp" "\$stage/db/x-ui.db"
+            rm -f "\$stage/db/x-ui.db-wal" "\$stage/db/x-ui.db-shm"
+            sqlite_backed_up=true
+        elif command -v sqlite3 >/dev/null 2>&1; then
+            sqlite3 -cmd '.timeout 5000' "\$INSTALL_DIR/db/x-ui.db" ".backup '\$stage/db/x-ui.db'"
+            [ -s "\$stage/db/x-ui.db" ] || { echo "SQLite online backup produced an empty file" >&2; exit 1; }
+            rm -f "\$stage/db/x-ui.db-wal" "\$stage/db/x-ui.db-shm"
+            sqlite_backed_up=true
+        fi
+        if [ "\$sqlite_backed_up" != "true" ]; then
+            echo "Warning: sqlite3 unavailable; backing up live DB files including WAL/SHM" >&2
         fi
     fi
 fi
 [ -d "\$INSTALL_DIR/cert" ] && cp -a "\$INSTALL_DIR/cert" "\$stage/cert"
 [ -d "\$INSTALL_DIR/caddy" ] && cp -a "\$INSTALL_DIR/caddy" "\$stage/caddy"
+if [ -d "\$INSTALL_DIR/webpanel" ]; then
+    mkdir -p "\$stage/webpanel"
+    [ -f "\$INSTALL_DIR/webpanel/webpanel.conf" ] && cp -a "\$INSTALL_DIR/webpanel/webpanel.conf" "\$stage/webpanel/"
+    [ -f "\$INSTALL_DIR/webpanel/auth.json" ] && cp -a "\$INSTALL_DIR/webpanel/auth.json" "\$stage/webpanel/"
+fi
 [ -f "\$INSTALL_DIR/compose.yaml" ] && cp -a "\$INSTALL_DIR/compose.yaml" "\$stage/compose.yaml"
 [ -f "\$INSTALL_DIR/.env" ] && cp -a "\$INSTALL_DIR/.env" "\$stage/.env"
+pg_dumped=false
 if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^3xui_postgres$'; then
-    docker exec 3xui_postgres pg_dump -U "\$PG_USER" "\$PG_DB" > "\$stage/postgres_dump.sql" 2>/dev/null || true
+    docker exec 3xui_postgres pg_dump -U "\$PG_USER" "\$PG_DB" > "\$stage/postgres_dump.sql"
+    [ -s "\$stage/postgres_dump.sql" ] || { echo "pg_dump produced an empty dump" >&2; exit 1; }
+    pg_dumped=true
+elif [ "\$PG_EXPECTED" = "true" ] && [ ! -d "\$INSTALL_DIR/pgdata" ]; then
+    echo "PostgreSQL backend configured but container is not running and no pgdata exists" >&2
+    exit 1
 fi
-[ -d "\$INSTALL_DIR/pgdata" ] && cp -a "\$INSTALL_DIR/pgdata" "\$stage/pgdata"
+if [ "\$pg_dumped" != "true" ] && [ -d "\$INSTALL_DIR/pgdata" ]; then
+    cp -a "\$INSTALL_DIR/pgdata" "\$stage/pgdata"
+fi
 
-tar -czf "\$BACKUP_DIR/backup_\$ts.tar.gz" -C "\$stage_parent" "backup_\$ts"
-chmod 600 "\$BACKUP_DIR/backup_\$ts.tar.gz"
-ls -1t "\$BACKUP_DIR"/backup_*.tar.gz 2>/dev/null | tail -n +\$((KEEP + 1)) | while IFS= read -r old_f; do rm -f "\$old_f"; done
+tar -czf "\$archive_tmp" -C "\$stage_parent" "\$stage_name"
+[ -s "\$archive_tmp" ] || { echo "Backup archive was not created" >&2; exit 1; }
+tar -tzf "\$archive_tmp" >/dev/null
+chmod 600 "\$archive_tmp"
+mv "\$archive_tmp" "\$archive"
+# Prune only after the new archive exists and verified above (B-03).
+ls -1t "\$BACKUP_DIR"/backup_*.tar.gz 2>/dev/null | tail -n +\$((KEEP + 1)) | while IFS= read -r old_f; do rm -f "\$old_f" || exit 1; done
 EOF
 )
 
@@ -4925,7 +5461,8 @@ apply_panel_cert() {
         get_panel_info || true
         local use_p_cert=false use_s_cert=false
         local cf="$INSTALL_DIR/caddy/Caddyfile"
-        local cf_bak="$INSTALL_DIR/caddy/Caddyfile.bak"
+        local cf_bak
+        cf_bak=$(_unique_sibling_path "$cf")
         run_q "grep -q $(quote_sh "tls /root/cert/$PROXY_DOMAIN/") $(quote_sh "$cf")" && use_p_cert=true
         if [[ "$SUB_MODE" == "dedicated" && -n "$SUB_DOMAIN" ]]; then
             run_q "grep -q $(quote_sh "tls /root/cert/$SUB_DOMAIN/") $(quote_sh "$cf")" && use_s_cert=true
@@ -4942,7 +5479,7 @@ apply_panel_cert() {
         local had_cf=false
         if run_q "test -f $(quote_sh "$cf")"; then
             had_cf=true
-            run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak") && chmod 644 $(quote_sh "$cf_bak")" || true
+            run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak") && chmod 644 $(quote_sh "$cf_bak")" || return 1
         fi
         if ! generate_caddyfile "$PROXY_DOMAIN" "$PROXY_PORT" "$PROXY_EMAIL" "$PANEL_PORT" "$PANEL_PATH" \
             "$SUB_MODE" "$SUB_DOMAIN" "$SUB_PORT" "$SUB_PATH" "$SUB_JSON_PATH" \
@@ -4959,6 +5496,8 @@ apply_panel_cert() {
                 if $had_cf; then
                     run_q "mv -f $(quote_sh "$cf_bak") $(quote_sh "$cf")" || true
                     _caddy_reload >/dev/null 2>&1 || true
+                else
+                    run_q "rm -f $(quote_sh "$cf")" || true
                 fi
                 error "Caddy rejected TLS configuration for $domain; rolled back"
                 return 1
@@ -5150,7 +5689,7 @@ cert_self_signed() {
         error "Invalid domain or IP address: $host"
         return 1
     fi
-    if ! [[ "$days" =~ ^[0-9]+$ ]] || (( 10#$days < 1 || 10#$days > 3650 )); then
+    if ! validate_uint_range "$days" 1 3650; then
         error "Invalid validity days '$days' (must be 1-3650)"
         return 1
     fi
@@ -5202,9 +5741,8 @@ EOF
 }
 
 cert_revoke() {
-    require_deployed || return 1
-    validate_safe_dir "$INSTALL_DIR" || { error "Unsafe install directory: $INSTALL_DIR"; return 1; }
-
+    # Validate inputs first, before any environment gate, so invalid input
+    # gets a validation error even when Docker is absent/broken.
     local domain="${1:-}" reason="${2:-unspecified}"
     if [[ -z "$domain" ]]; then
         echo ""
@@ -5221,6 +5759,14 @@ cert_revoke() {
             return 1
             ;;
     esac
+    validate_safe_dir "$INSTALL_DIR" || { error "Unsafe install directory: $INSTALL_DIR"; return 1; }
+    # Local cert deletion + Caddyfile regeneration do not need Docker/Compose
+    # (recovery path); only require that an install tree exists. Sub-steps
+    # that need containers (DB clear, Caddy reload) stay conditional below.
+    if ! run_q "test -d $(quote_sh "$INSTALL_DIR")"; then
+        error "Not deployed (no install directory at $INSTALL_DIR). Run deploy first."
+        return 1
+    fi
 
     local dest="$INSTALL_DIR/cert/$domain"
     local le_cert="/etc/letsencrypt/live/$domain/fullchain.pem"
@@ -5234,6 +5780,8 @@ cert_revoke() {
     fi
 
     confirm "Revoke and delete certificate for '${domain}' (reason: ${reason})?" || return 0
+
+    local failures=0
 
     if $has_le; then
         if ! run_q "command -v certbot"; then
@@ -5251,42 +5799,95 @@ cert_revoke() {
         success "Revoked Let's Encrypt certificate for $domain"
     fi
 
-    if $has_local; then
-        run "rm -rf $(quote_sh "$dest")" || { error "Failed to delete $dest"; return 1; }
-        success "Removed local certificate directory $dest"
-    fi
-
-    # Clear references in 3X-UI database if active
+    # Clear DB references before deleting files, and only claim success for
+    # writes that actually succeeded (B-09).
     local db_changed=false
     if is_running || is_pg_running || run_q "test -f $(quote_sh "$INSTALL_DIR/db/x-ui.db")"; then
         local cur_wcert cur_scert
         cur_wcert=$(xui_db_get "webCertFile" || true)
         cur_scert=$(xui_db_get "subCertFile" || true)
         if [[ "$cur_wcert" == *"/cert/${domain}/"* ]]; then
-            xui_db_set "webCertFile" "" || true
-            xui_db_set "webKeyFile" "" || true
-            db_changed=true
-            info "Cleared webCertFile/webKeyFile references for $domain"
+            if xui_db_set "webCertFile" "" && xui_db_set "webKeyFile" ""; then
+                db_changed=true
+                info "Cleared webCertFile/webKeyFile references for $domain"
+            else
+                error "Failed to clear webCertFile/webKeyFile references for $domain"
+                failures=$(( failures + 1 ))
+            fi
         fi
         if [[ "$cur_scert" == *"/cert/${domain}/"* ]]; then
-            xui_db_set "subCertFile" "" || true
-            xui_db_set "subKeyFile" "" || true
-            db_changed=true
-            info "Cleared subCertFile/subKeyFile references for $domain"
+            if xui_db_set "subCertFile" "" && xui_db_set "subKeyFile" ""; then
+                db_changed=true
+                info "Cleared subCertFile/subKeyFile references for $domain"
+            else
+                error "Failed to clear subCertFile/subKeyFile references for $domain"
+                failures=$(( failures + 1 ))
+            fi
         fi
     fi
 
-    if $db_changed && is_running; then
-        restart_panel || true
-    fi
-
+    # Regenerate the Caddyfile (without the revoked cert) before deleting
+    # the local files, so a live Caddyfile never references a deleted cert.
     load_proxy_conf
     if $PROXY_ENABLED && [[ -n "$PROXY_DOMAIN" ]]; then
         if run_q "grep -q $(quote_sh "/root/cert/$domain/") $(quote_sh "$INSTALL_DIR/caddy/Caddyfile")"; then
             info "Updating Caddyfile after certificate removal..."
             get_panel_info >/dev/null 2>&1 || true
-            _sync_caddy_if_active "$PANEL_PORT" "$PANEL_PATH" || warn "Caddy reload warning after cert removal"
+            # _sync_caddy_if_active re-derives cert usage from files on disk;
+            # temporarily hide the cert dir so it regenerates without tls.
+            local hidden_dest="" hide_failed=false
+            if $has_local; then
+                hidden_dest="$(_unique_sibling_path "$dest").revoking"
+                if ! run_q "mv $(quote_sh "$dest") $(quote_sh "$hidden_dest")"; then
+                    hidden_dest=""
+                    hide_failed=true
+                fi
+            fi
+            if $hide_failed; then
+                error "Failed to stage $dest for removal; Caddyfile left unchanged"
+                failures=$(( failures + 1 ))
+            elif _sync_caddy_if_active "$PANEL_PORT" "$PANEL_PATH"; then
+                if [[ -n "$hidden_dest" ]]; then
+                    if run "rm -rf $(quote_sh "$hidden_dest")"; then
+                        has_local=false
+                        success "Removed local certificate directory $dest"
+                    else
+                        error "Caddyfile updated but failed to delete $hidden_dest"
+                        failures=$(( failures + 1 ))
+                        has_local=false
+                    fi
+                fi
+            else
+                error "Failed to update Caddyfile after certificate removal; Caddyfile may still reference $domain"
+                failures=$(( failures + 1 ))
+                # Restore the cert dir so the still-referencing Caddyfile
+                # remains valid until the operator fixes the sync.
+                if [[ -n "$hidden_dest" ]]; then
+                    run_q "mv $(quote_sh "$hidden_dest") $(quote_sh "$dest")" || {
+                        error "Also failed to restore $dest from $hidden_dest"
+                        has_local=false
+                    }
+                fi
+            fi
         fi
+    fi
+
+    if $has_local; then
+        if run "rm -rf $(quote_sh "$dest")"; then
+            success "Removed local certificate directory $dest"
+        else
+            error "Failed to delete $dest"
+            failures=$(( failures + 1 ))
+        fi
+    fi
+
+    if $db_changed && is_running; then
+        restart_panel || { error "Panel restart after certificate removal failed"; failures=$(( failures + 1 )); }
+    fi
+
+    if (( failures > 0 )); then
+        error "Certificate revocation for $domain completed with $failures failure(s); see errors above."
+        return 1
     fi
     return 0
 }
@@ -5535,7 +6136,8 @@ _collect_caddy_inbound_blocks() {
     local seen_paths="|${p_base}|${s_base}|${j_base}|${wp_base}|"
     local id en proto listen port remark net sec path fw_proto
     while IFS='|' read -r id en proto listen port remark net sec path fw_proto; do
-        [[ "$id" =~ ^[0-9]+$ ]] || continue
+        validate_uint_range "$id" 1 999999999 || continue
+        validate_port "$port" || continue
         _is_inbound_enabled "$en" || continue
         [[ "$listen" == "127.0.0.1" || "$listen" == "::1" || "$listen" == "localhost" ]] || continue
         [[ "$net" == "ws" || "$net" == "httpupgrade" || "$net" == "xhttp" || "$net" == "splithttp" || "$net" == "grpc" ]] || continue
@@ -5580,9 +6182,11 @@ EOF
 # ─── Reverse Proxy (Caddy) ──────────────────────────────────────────────────
 inject_caddy_compose() {
     local cfg="$INSTALL_DIR/compose.yaml"
+    local cfg_tmp
+    cfg_tmp=$(_unique_sibling_path "$cfg")
     local q_cfg q_tmp
     q_cfg=$(quote_sh "$cfg")
-    q_tmp=$(quote_sh "${cfg}.tmp")
+    q_tmp=$(quote_sh "$cfg_tmp")
 
     local cur_yaml
     cur_yaml=$(run_out "cat $q_cfg") || return 1
@@ -5626,16 +6230,18 @@ inject_caddy_compose() {
     if $REMOTE; then
         printf '%s\n' "$new_yaml" | ssh_cmd "umask 077 && cat > $q_tmp && chmod 600 $q_tmp && mv $q_tmp $q_cfg"
     else
-        ( umask 077; printf '%s\n' "$new_yaml" > "${cfg}.tmp" )
-        chmod 600 "${cfg}.tmp" && mv "${cfg}.tmp" "$cfg"
+        ( umask 077; printf '%s\n' "$new_yaml" > "$cfg_tmp" )
+        chmod 600 "$cfg_tmp" && mv "$cfg_tmp" "$cfg"
     fi
 }
 
 remove_caddy_compose() {
     local cfg="$INSTALL_DIR/compose.yaml"
+    local cfg_tmp
+    cfg_tmp=$(_unique_sibling_path "$cfg")
     local q_cfg q_tmp
     q_cfg=$(quote_sh "$cfg")
-    q_tmp=$(quote_sh "${cfg}.tmp")
+    q_tmp=$(quote_sh "$cfg_tmp")
 
     run_q "test -f $q_cfg" || return 0
     run_q "grep -qE '^  caddy:' $q_cfg" || return 0
@@ -5652,8 +6258,8 @@ remove_caddy_compose() {
     if $REMOTE; then
         printf '%s\n' "$new_yaml" | ssh_cmd "umask 077 && cat > $q_tmp && chmod 600 $q_tmp && mv $q_tmp $q_cfg"
     else
-        ( umask 077; printf '%s\n' "$new_yaml" > "${cfg}.tmp" )
-        chmod 600 "${cfg}.tmp" && mv "${cfg}.tmp" "$cfg"
+        ( umask 077; printf '%s\n' "$new_yaml" > "$cfg_tmp" )
+        chmod 600 "$cfg_tmp" && mv "$cfg_tmp" "$cfg"
     fi
 }
 
@@ -6379,7 +6985,7 @@ ${footer_block}
 EOF
 
     if $REMOTE; then
-        tar -cf - -C "$tmp_site" . | ssh_cmd "mkdir -p $(quote_sh "$site_dir") && chmod 755 $(quote_sh "$site_dir") && tar --no-same-owner -xf - -C $(quote_sh "$site_dir") && find $(quote_sh "$site_dir") -type d -exec chmod 755 {} + && find $(quote_sh "$site_dir") -type f -exec chmod 644 {} +"
+        tar -cf - -C "$tmp_site" . | ssh_cmd "mkdir -p $(quote_sh "$site_dir") && chmod 755 $(quote_sh "$site_dir") && tar --no-same-owner --no-same-permissions -xf - -C $(quote_sh "$site_dir") && find $(quote_sh "$site_dir") -type d -exec chmod 755 {} + && find $(quote_sh "$site_dir") -type f -exec chmod 644 {} +"
     else
         mkdir -p "$site_dir/assets"
         cp -a "$tmp_site/." "$site_dir/"
@@ -6461,6 +7067,10 @@ _caddy_probe_redirect_blocks() {
     local effective_mode="redirect"
     local dest="${PROBE_REDIRECT_TARGET:-https://www.cloudflare.com}"
     local status="${PROBE_REDIRECT_STATUS:-302}"
+    case "$status" in
+        301|302|307) ;;
+        *) return 0 ;;
+    esac
 
     case "$active_state" in
         disabled|fallback_decoy)
@@ -6718,6 +7328,42 @@ generate_caddyfile() {
     local use_existing_panel_cert="${11:-false}"
     local use_existing_sub_cert="${12:-false}"
 
+    # Boundary validation (B-01): every interpolated value is validated
+    # before anything is written, so DB/config-supplied values cannot inject
+    # Caddyfile directives. Fail closed with a clear error.
+    validate_domain "$panel_domain" || { error "Refusing to generate Caddyfile: invalid panel domain"; return 1; }
+    validate_port "$https_port" || { error "Refusing to generate Caddyfile: invalid HTTPS port"; return 1; }
+    if [[ -n "$acme_email" ]] && ! validate_email "$acme_email"; then
+        error "Refusing to generate Caddyfile: invalid ACME email"
+        return 1
+    fi
+    validate_port "$panel_port" || { error "Refusing to generate Caddyfile: invalid panel port"; return 1; }
+    panel_path=$(_normalize_webpath "$panel_path")
+    validate_webpath "$panel_path" || { error "Refusing to generate Caddyfile: invalid panel path"; return 1; }
+    case "$sub_mode" in
+        none|same|dedicated) ;;
+        *) error "Refusing to generate Caddyfile: invalid subscription mode"; return 1 ;;
+    esac
+    case "$use_existing_panel_cert" in true|false) ;; *) error "Refusing to generate Caddyfile: invalid panel cert flag"; return 1 ;; esac
+    case "$use_existing_sub_cert" in true|false) ;; *) error "Refusing to generate Caddyfile: invalid subscription cert flag"; return 1 ;; esac
+    if [[ "$sub_mode" == "dedicated" ]]; then
+        validate_domain "$sub_domain" || { error "Refusing to generate Caddyfile: invalid subscription domain"; return 1; }
+    elif [[ -n "$sub_domain" ]] && ! validate_domain "$sub_domain"; then
+        error "Refusing to generate Caddyfile: invalid subscription domain"
+        return 1
+    fi
+    validate_port "$sub_port" || { error "Refusing to generate Caddyfile: invalid subscription port"; return 1; }
+    sub_path=$(_normalize_webpath "$sub_path")
+    sub_json_path=$(_normalize_webpath "$sub_json_path")
+    if [[ "$sub_path" == "/" ]] || ! validate_webpath "$sub_path"; then
+        error "Refusing to generate Caddyfile: invalid subscription path"
+        return 1
+    fi
+    if [[ "$sub_json_path" == "/" ]] || ! validate_webpath "$sub_json_path"; then
+        error "Refusing to generate Caddyfile: invalid JSON subscription path"
+        return 1
+    fi
+
     if run_q "test -f $(quote_sh "$INSTALL_DIR/caddy/probe.conf")"; then
         load_probe_conf
     elif run_q "test -f $(quote_sh "$INSTALL_DIR/caddy/probe-state.json")"; then
@@ -6736,6 +7382,14 @@ generate_caddyfile() {
     [[ -z "$base_no_slash" ]] && base_no_slash="/"
 
     local wp_path_norm wp_no_slash
+    if $WEBPANEL_ENABLED; then
+        validate_port "${WEBPANEL_PORT:-}" || { error "Refusing to generate Caddyfile: invalid WebPanel port"; return 1; }
+        case "${WEBPANEL_BIND:-127.0.0.1}" in
+            127.0.0.1|::1) ;;
+            *) error "Refusing to generate Caddyfile: WebPanel bind must be loopback"; return 1 ;;
+        esac
+        validate_webpath "$(_normalize_webpath "${WEBPANEL_PATH:-/deploy/}")" || { error "Refusing to generate Caddyfile: invalid WebPanel path"; return 1; }
+    fi
     wp_path_norm=$(_normalize_webpath "${WEBPANEL_PATH:-/deploy/}")
     wp_no_slash="${wp_path_norm%/}"
     [[ -z "$wp_no_slash" ]] && wp_no_slash="/deploy"
@@ -6771,6 +7425,8 @@ generate_caddyfile() {
         fi
         if ! $wp_sub_conflict; then
             effective_wp_path="$wp_path_norm"
+            local wp_upstream
+            wp_upstream=$(_format_host_port "${WEBPANEL_BIND:-127.0.0.1}" "${WEBPANEL_PORT:-2059}")
             webpanel_redir=$'\n'"    redir ${wp_no_slash} ${wp_no_slash}/ 308"
             webpanel_block=$(cat <<EOF
 
@@ -6782,7 +7438,7 @@ generate_caddyfile() {
         request_body {
             max_size 16MB
         }
-        reverse_proxy ${WEBPANEL_BIND:-127.0.0.1}:${WEBPANEL_PORT:-2059} {
+        reverse_proxy ${wp_upstream} {
             header_up Host {http.request.hostport}
             header_up X-Forwarded-Host {http.request.host}
             header_up X-Forwarded-Port {http.request.port}
@@ -6897,12 +7553,17 @@ EOF
 
     local cdir="$INSTALL_DIR/caddy"
     local cfile="$cdir/Caddyfile"
+    local cfile_tmp
+    cfile_tmp=$(_unique_sibling_path "$cfile")
     run "mkdir -p $(quote_sh "$cdir") $(quote_sh "$cdir/data") $(quote_sh "$cdir/config") && chmod 755 $(quote_sh "$cdir") && chmod 700 $(quote_sh "$cdir/data") $(quote_sh "$cdir/config")" || return 1
     if $REMOTE; then
-        printf '%s\n' "$caddyfile_body" | ssh_cmd "cat > $(quote_sh "$cfile") && chmod 644 $(quote_sh "$cfile")"
+        printf '%s\n' "$caddyfile_body" | ssh_cmd "umask 077 && cat > $(quote_sh "$cfile_tmp") && chmod 644 $(quote_sh "$cfile_tmp") && mv $(quote_sh "$cfile_tmp") $(quote_sh "$cfile")" || {
+            run_q "rm -f $(quote_sh "$cfile_tmp")" || true
+            return 1
+        }
     else
-        printf '%s\n' "$caddyfile_body" > "$cfile"
-        chmod 644 "$cfile"
+        ( umask 077; printf '%s\n' "$caddyfile_body" > "$cfile_tmp" ) || { rm -f "$cfile_tmp"; return 1; }
+        chmod 644 "$cfile_tmp" && mv "$cfile_tmp" "$cfile" || { rm -f "$cfile_tmp"; return 1; }
     fi
 }
 
@@ -6922,6 +7583,11 @@ setup_reverse_proxy() {
 
     # 1. Ensure non-root webBasePath so '/' belongs to the decoy site.
     local panel_path="$PANEL_PATH"
+    panel_path=$(_normalize_webpath "$panel_path")
+    if ! validate_webpath "$panel_path"; then
+        error "Panel Web Base Path from settings is invalid; fix it in the panel before proxy setup."
+        return 1
+    fi
     if [[ "$panel_path" == "/" ]]; then
         warn "Panel Web Base Path is currently '/' — a dedicated path is required behind a decoy site."
         local new_base
@@ -7246,6 +7912,11 @@ configure_reverse_proxy_cli() {
     [[ "$sub_mode" =~ ^(none|same|dedicated)$ ]] || { error "sub_mode must be none, same, or dedicated"; return 1; }
 
     local panel_path="$PANEL_PATH"
+    panel_path=$(_normalize_webpath "$panel_path")
+    if ! validate_webpath "$panel_path"; then
+        error "Panel Web Base Path from settings is invalid; fix it in the panel before proxy configure."
+        return 1
+    fi
     if [[ "$panel_path" == "/" ]]; then
         local gen_path="/$(generate_random_string 12)/"
         run "$(_xui_setting_cmd -webBasePath "$gen_path")" || { error "Failed to assign non-root Web Base Path"; return 1; }
@@ -7292,13 +7963,24 @@ configure_reverse_proxy_cli() {
     fi
 
     # Snapshot proxy.conf, Caddyfile, webpanel.conf for transactional rollback
-    local pconf="$INSTALL_DIR/caddy/proxy.conf" pconf_bak="$INSTALL_DIR/caddy/proxy.conf.bak"
-    local cf="$INSTALL_DIR/caddy/Caddyfile" cf_bak="$INSTALL_DIR/caddy/Caddyfile.bak"
-    local wpconf="$INSTALL_DIR/webpanel/webpanel.conf" wpconf_bak="$INSTALL_DIR/webpanel/webpanel.conf.bak"
+    local pconf="$INSTALL_DIR/caddy/proxy.conf" cf="$INSTALL_DIR/caddy/Caddyfile" wpconf="$INSTALL_DIR/webpanel/webpanel.conf"
+    local pconf_bak cf_bak wpconf_bak
+    pconf_bak=$(_unique_sibling_path "$pconf")
+    cf_bak=$(_unique_sibling_path "$cf")
+    wpconf_bak=$(_unique_sibling_path "$wpconf")
     local had_pconf=false had_cf=false had_wpconf=false
-    run_q "test -f $(quote_sh "$pconf")" && { had_pconf=true; run "cp $(quote_sh "$pconf") $(quote_sh "$pconf_bak")" || true; }
-    run_q "test -f $(quote_sh "$cf")" && { had_cf=true; run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak")" || true; }
-    run_q "test -f $(quote_sh "$wpconf")" && { had_wpconf=true; run "cp $(quote_sh "$wpconf") $(quote_sh "$wpconf_bak")" || true; }
+    if run_q "test -f $(quote_sh "$pconf")"; then
+        had_pconf=true
+        run "cp $(quote_sh "$pconf") $(quote_sh "$pconf_bak")" || { error "Failed to snapshot proxy.conf; aborting"; return 1; }
+    fi
+    if run_q "test -f $(quote_sh "$cf")"; then
+        had_cf=true
+        run "cp $(quote_sh "$cf") $(quote_sh "$cf_bak")" || { error "Failed to snapshot Caddyfile; aborting"; return 1; }
+    fi
+    if run_q "test -f $(quote_sh "$wpconf")"; then
+        had_wpconf=true
+        run "cp $(quote_sh "$wpconf") $(quote_sh "$wpconf_bak")" || { error "Failed to snapshot webpanel.conf; aborting"; return 1; }
+    fi
 
     _restore_proxy_snapshot() {
         $had_pconf && run_q "mv -f $(quote_sh "$pconf_bak") $(quote_sh "$pconf")" || run_q "rm -f $(quote_sh "$pconf_bak")" || true
@@ -7864,7 +8546,7 @@ _install_webpanel_files() {
 
     if [[ -n "$script_dir" && -f "$script_dir/webpanel/server.py" && -f "$script_dir/webpanel/static/index.html" ]]; then
         if $REMOTE; then
-            tar -cf - -C "$script_dir/webpanel" . | ssh_cmd "tar --no-same-owner -xf - -C $(quote_sh "$dst")" || return 1
+            tar -cf - -C "$script_dir/webpanel" . | ssh_cmd "tar --no-same-owner --no-same-permissions -xf - -C $(quote_sh "$dst")" || return 1
         else
             cp -a "$script_dir/webpanel/." "$dst/" || return 1
         fi
@@ -8114,7 +8796,7 @@ webpanel_update_settings() {
         v="${kv#*=}"
         case "$k" in
             idle)
-                if ! [[ "$v" =~ ^[0-9]+$ ]] || (( 10#$v < 5 || 10#$v > 1440 )); then
+                if ! validate_uint_range "$v" 5 1440; then
                     error "Session idle timeout must be 5..1440 minutes"
                     return 1
                 fi
@@ -9098,7 +9780,7 @@ security_audit() {
         _aud_warn "Two-Factor Authentication (2FA) is disabled (enable inside 3X-UI web settings)"
     fi
 
-    if [[ "${PANEL_SESSION_AGE:-}" =~ ^[0-9]+$ ]] && (( 10#$PANEL_SESSION_AGE > 0 && 10#$PANEL_SESSION_AGE <= 1440 )); then
+    if validate_uint_range "${PANEL_SESSION_AGE:-}" 1 1440; then
         _aud_pass "Panel session timeout set to ${PANEL_SESSION_AGE}m"
     else
         _aud_warn "Panel session timeout unset or > 24h (${PANEL_SESSION_AGE:-0}m) — configure via Settings"
@@ -9386,6 +10068,10 @@ Options:
   -y, --yes               Auto-confirm destructive or interactive confirmation prompts
   -v, --verbose           Enable debug logging to stderr and log file
       --force-compat      Override unsupported 3x-ui version/preflight blocks
+      --allow-default-credentials
+                          Allow deploy to succeed with default admin/admin
+                          credentials (not recommended; env:
+                          XUI_ALLOW_DEFAULT_CREDENTIALS=1)
   -V, --version           Print 3xui-deploy version and exit
   -h, --help              Show this help message
 
@@ -9560,6 +10246,40 @@ _verify_checksum_if_present() {
     return 0
 }
 
+# Mandatory variant (B-04): missing/empty sums file is a failure, not a skip.
+_verify_checksum_required() {
+    local sums_file="${1:-}" rel_path="${2:-}" local_file="${3:-}"
+    if [[ -z "$sums_file" || ! -s "$sums_file" ]]; then
+        error "SHA256SUMS.txt is required to verify ${rel_path} but is missing or empty"
+        return 1
+    fi
+    _verify_checksum_if_present "$sums_file" "$rel_path" "$local_file"
+}
+
+# Atomically replace dst with src via a same-directory temp file + mv, so a
+# running script is never truncated in place (B-04/B-06).
+_atomic_replace_file() {
+    local src="$1" dst="$2" mode="${3:-755}" use_sudo="${4:-false}"
+    local dst_dir tmp
+    dst_dir=$(dirname "$dst")
+    if $use_sudo; then
+        sudo mkdir -p "$dst_dir" || return 1
+        tmp=$(sudo mktemp "$dst_dir/.3xui-deploy.XXXXXX") || return 1
+        if sudo install -m "$mode" "$src" "$tmp" && sudo mv -f "$tmp" "$dst"; then
+            return 0
+        fi
+        sudo rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    mkdir -p "$dst_dir" || return 1
+    tmp=$(mktemp "$dst_dir/.3xui-deploy.XXXXXX") || return 1
+    if install -m "$mode" "$src" "$tmp" && mv -f "$tmp" "$dst"; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+}
+
 _deploy_version_info() {
     local check_remote=false
     [[ "${1:-}" == "--check" ]] && check_remote=true
@@ -9628,19 +10348,23 @@ deploy_version_cmd() {
 }
 
 _download_script_to() {
-    local dst="$1" ref="${2:-main}" sums_file="${3:-}"
+    local dst="$1" ref="${2:-main}" sums_file="${3:-}" require_sums="${4:-false}"
     local url
     url="$(_repo_raw_base_for_ref "$ref")/manage.sh"
     _deploy_http_get "$url" "$dst" || return 1
     [[ -s "$dst" ]] || return 1
     head -n 1 "$dst" | grep -q '^#!/usr/bin/env bash' || return 1
     head -n 5 "$dst" | grep -q '^# 3X-UI Manager$' || return 1
-    _verify_checksum_if_present "$sums_file" "manage.sh" "$dst" || return 1
+    if [[ "$require_sums" == "true" ]]; then
+        _verify_checksum_required "$sums_file" "manage.sh" "$dst" || return 1
+    else
+        _verify_checksum_if_present "$sums_file" "manage.sh" "$dst" || return 1
+    fi
     bash -n "$dst" 2>/dev/null
 }
 
 _sync_webpanel_from_ref() {
-    local ref="${1:-main}" sums_file="${2:-}" manage_src="${3:-}"
+    local ref="${1:-main}" sums_file="${2:-}" manage_src="${3:-}" require_sums="${4:-false}" expected_ver="${5:-}"
     local dst="$INSTALL_DIR/webpanel"
     run_q "test -f $(quote_sh "$dst/server.py")" || return 0
 
@@ -9670,11 +10394,22 @@ _sync_webpanel_from_ref() {
             error "Failed to download ${rel} from ${ref}"
             return 1
         fi
-        if ! _verify_checksum_if_present "$sums_file" "$rel" "$local_target"; then
-            rm -rf "$stage"
-            return 1
+        if [[ "$require_sums" == "true" ]]; then
+            _verify_checksum_required "$sums_file" "$rel" "$local_target" || { rm -rf "$stage"; return 1; }
+        else
+            _verify_checksum_if_present "$sums_file" "$rel" "$local_target" || { rm -rf "$stage"; return 1; }
         fi
     done
+
+    if [[ -n "$expected_ver" ]]; then
+        local staged_wp_ver
+        staged_wp_ver=$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${stage}/webpanel/__init__.py" 2>/dev/null | head -n 1)
+        if [[ "$staged_wp_ver" != "$expected_ver" ]]; then
+            rm -rf "$stage"
+            error "Downloaded WebPanel version '${staged_wp_ver:-unknown}' does not match expected '${expected_ver}'; aborting"
+            return 1
+        fi
+    fi
 
     if command -v python3 &>/dev/null; then
         if ! python3 -m py_compile \
@@ -9690,7 +10425,7 @@ _sync_webpanel_from_ref() {
     fi
 
     if $REMOTE; then
-        if ! tar -cf - -C "$stage/webpanel" . | ssh_cmd "mkdir -p $(quote_sh "$dst/static") && tar --no-same-owner -xf - -C $(quote_sh "$dst")"; then
+        if ! tar -cf - -C "$stage/webpanel" . | ssh_cmd "mkdir -p $(quote_sh "$dst/static") && tar --no-same-owner --no-same-permissions -xf - -C $(quote_sh "$dst")"; then
             rm -rf "$stage"
             error "Failed to copy staged WebPanel files to remote host"
             return 1
@@ -9768,16 +10503,13 @@ self_install() {
         fi
     fi
 
-    local bin_dir
-    bin_dir=$(dirname "$BIN_INSTALL_PATH")
+    local rc=0
     if [[ $EUID -eq 0 ]] || _can_write_bin_path "$BIN_INSTALL_PATH"; then
-        mkdir -p "$bin_dir"
-        install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH" || { cp "$tmp_script" "$BIN_INSTALL_PATH" && chmod 755 "$BIN_INSTALL_PATH"; }
+        _atomic_replace_file "$tmp_script" "$BIN_INSTALL_PATH" 755 false || rc=1
     else
         info "Installing to $BIN_INSTALL_PATH (sudo required)..."
-        sudo install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH"
+        _atomic_replace_file "$tmp_script" "$BIN_INSTALL_PATH" 755 true || rc=1
     fi
-    local rc=$?
     rm -f "$tmp_script"
 
     if (( rc == 0 )); then
@@ -9859,23 +10591,39 @@ self_update() {
         fi
     fi
 
+    if $REMOTE; then
+        warn "Remote mode: the CLI script is updated locally; only the WebPanel sync targets the remote host."
+    fi
+
     local tmp_script tmp_sums
     tmp_script=$(mktemp /tmp/3xui-update.XXXXXX.sh) || { error "Failed to create temp file"; return 1; }
     tmp_sums=$(mktemp /tmp/3xui-sums.XXXXXX) || { rm -f "$tmp_script"; error "Failed to create temp checksum file"; return 1; }
     chmod 600 "$tmp_script" "$tmp_sums" 2>/dev/null || true
 
+    # Checksum policy (B-04): release refs must verify against
+    # SHA256SUMS.txt. A missing/unfetchable sums file aborts unless the
+    # operator explicitly passed --force; a present sums file is always
+    # enforced (missing entry or mismatch fails).
+    local require_sums=false
     if [[ "$target_ref" == v* ]]; then
         if _download_release_checksums "$target_ref" "$tmp_sums"; then
             info "Downloaded SHA256SUMS.txt for ${target_ref}"
-        else
+            require_sums=true
+        elif $force_update; then
+            warn "SHA256SUMS.txt for ${target_ref} could not be downloaded; proceeding WITHOUT checksum verification because --force was given."
             : > "$tmp_sums"
+        else
+            rm -f "$tmp_script" "$tmp_sums"
+            error "SHA256SUMS.txt for ${target_ref} could not be downloaded; refusing unverified update (re-run with --force to override)."
+            return 1
         fi
     else
+        warn "Updating from '${target_ref}' has no release checksums; integrity relies on HTTPS + version check only."
         : > "$tmp_sums"
     fi
 
     info "Downloading 3xui-deploy (${target_ref}${target_ver:+ · v${target_ver}}) from ${REPO_URL}..."
-    if ! _download_script_to "$tmp_script" "$target_ref" "$tmp_sums"; then
+    if ! _download_script_to "$tmp_script" "$target_ref" "$tmp_sums" "$require_sums"; then
         rm -f "$tmp_script" "$tmp_sums"
         error "Failed to download or validate updated script from ${target_ref}"
         return 1
@@ -9883,54 +10631,172 @@ self_update() {
 
     local new_ver=""
     new_ver=$(_deploy_extract_script_version "$tmp_script" || true)
-    new_ver="${new_ver:-${target_ver:-unknown}}"
-
-    local updated=false
-    if [[ "${XUI_SOURCE_ONLY:-0}" != "1" && -f "${0:-}" && "$0" != /dev/fd/* && "$0" != /proc/* && "$0" != "bash" && "$0" != "-bash" ]] && head -n 5 "$0" 2>/dev/null | grep -q '^# 3X-UI Manager$'; then
-        if [[ -w "$0" ]]; then
-            install -m 0755 "$tmp_script" "$0" && updated=true
-        elif [[ $EUID -ne 0 ]] && command -v sudo &>/dev/null; then
-            sudo install -m 0755 "$tmp_script" "$0" && updated=true
-        fi
-    fi
-
-    local bin_dir
-    bin_dir=$(dirname "$BIN_INSTALL_PATH")
-    if [[ -e "$BIN_INSTALL_PATH" ]] && [[ "$(realpath "$BIN_INSTALL_PATH" 2>/dev/null || echo "$BIN_INSTALL_PATH")" != "$(realpath "${0:-}" 2>/dev/null || echo "")" ]]; then
-        if [[ $EUID -eq 0 ]] || _can_write_bin_path "$BIN_INSTALL_PATH"; then
-            cp -a "$BIN_INSTALL_PATH" "${BIN_INSTALL_PATH}.bak" 2>/dev/null || true
-            install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH" && updated=true
-        elif command -v sudo &>/dev/null; then
-            sudo cp -a "$BIN_INSTALL_PATH" "${BIN_INSTALL_PATH}.bak" 2>/dev/null || true
-            sudo install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH" && updated=true
-        fi
-    fi
-
-    if ! $updated; then
-        if [[ $EUID -eq 0 ]] || _can_write_bin_path "$BIN_INSTALL_PATH"; then
-            mkdir -p "$bin_dir"
-            install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH" && updated=true
-        elif command -v sudo &>/dev/null; then
-            sudo install -m 0755 "$tmp_script" "$BIN_INSTALL_PATH" && updated=true
-        fi
-    fi
-
-    local wp_sync_rc=0
-    if run_q "test -f $(quote_sh "$INSTALL_DIR/webpanel/server.py")"; then
-        _sync_webpanel_from_ref "$target_ref" "$tmp_sums" "$tmp_script" || wp_sync_rc=1
-    elif ! $REMOTE && [[ -f "$INSTALL_DIR/webpanel/manage.sh" ]] && [[ "$(realpath "$INSTALL_DIR/webpanel/manage.sh" 2>/dev/null || echo "$INSTALL_DIR/webpanel/manage.sh")" != "$(realpath "${0:-}" 2>/dev/null || echo "")" ]]; then
-        if [[ $EUID -eq 0 || -w "$INSTALL_DIR/webpanel/manage.sh" ]]; then
-            install -m 0755 "$tmp_script" "$INSTALL_DIR/webpanel/manage.sh" || true
-        elif command -v sudo &>/dev/null; then
-            sudo install -m 0755 "$tmp_script" "$INSTALL_DIR/webpanel/manage.sh" || true
-        fi
-    fi
-
-    rm -f "$tmp_script" "$tmp_sums"
-    if (( wp_sync_rc != 0 )); then
-        error "Manager script updated to v${new_ver}, but WebPanel sync failed"
+    if [[ -z "$new_ver" ]]; then
+        rm -f "$tmp_script" "$tmp_sums"
+        error "Downloaded script has no DEPLOY_VERSION; refusing to install."
         return 1
     fi
+    if [[ -n "$target_ver" && "$new_ver" != "$target_ver" ]]; then
+        rm -f "$tmp_script" "$tmp_sums"
+        error "Downloaded script version '${new_ver}' does not match expected '${target_ver}' for ${target_ref}; refusing to install."
+        return 1
+    fi
+
+    # Determine script targets (canonical paths, de-duplicated).
+    local targets=() target_sudo=()
+    local self_path="" bin_path="$BIN_INSTALL_PATH"
+    if [[ "${XUI_SOURCE_ONLY:-0}" != "1" && -f "${0:-}" && "$0" != /dev/fd/* && "$0" != /proc/* && "$0" != "bash" && "$0" != "-bash" ]] && head -n 5 "$0" 2>/dev/null | grep -q '^# 3X-UI Manager$'; then
+        self_path=$(realpath "$0" 2>/dev/null || printf '%s' "$0")
+    fi
+    if [[ -e "$BIN_INSTALL_PATH" ]]; then
+        bin_path=$(realpath "$BIN_INSTALL_PATH" 2>/dev/null || printf '%s' "$BIN_INSTALL_PATH")
+    fi
+    if [[ -n "$self_path" ]]; then
+        targets+=("$self_path")
+        if [[ -w "$self_path" || $EUID -eq 0 ]]; then target_sudo+=(false); else target_sudo+=(true); fi
+    fi
+    if [[ "$bin_path" != "$self_path" ]]; then
+        # Update the installed CLI if present, or install it if nothing else
+        # would be updated.
+        if [[ -e "$BIN_INSTALL_PATH" || ${#targets[@]} -eq 0 ]]; then
+            targets+=("$bin_path")
+            if [[ $EUID -eq 0 ]] || _can_write_bin_path "$bin_path"; then target_sudo+=(false); else target_sudo+=(true); fi
+        fi
+    fi
+    local wp_manage_path=""
+    if ! run_q "test -f $(quote_sh "$INSTALL_DIR/webpanel/server.py")" && ! $REMOTE && [[ -f "$INSTALL_DIR/webpanel/manage.sh" ]]; then
+        wp_manage_path=$(realpath "$INSTALL_DIR/webpanel/manage.sh" 2>/dev/null || printf '%s' "$INSTALL_DIR/webpanel/manage.sh")
+        if [[ "$wp_manage_path" != "$self_path" && "$wp_manage_path" != "$bin_path" ]]; then
+            targets+=("$wp_manage_path")
+            if [[ $EUID -eq 0 || -w "$wp_manage_path" ]]; then target_sudo+=(false); else target_sudo+=(true); fi
+        fi
+    fi
+    if (( ${#targets[@]} == 0 )); then
+        rm -f "$tmp_script" "$tmp_sums"
+        error "Could not determine a writable script target to update"
+        return 1
+    fi
+
+    # Snapshot every target (and the WebPanel tree) before mutating, so a
+    # later failure rolls back earlier targets instead of leaving skew.
+    local backups=() i dst bak
+    for (( i=0; i<${#targets[@]}; i++ )); do
+        dst="${targets[$i]}"
+        if [[ -e "$dst" ]]; then
+            bak=$(_unique_sibling_path "$dst")
+            if [[ "${target_sudo[$i]}" == "true" ]]; then
+                sudo cp -a "$dst" "$bak" || bak=""
+            else
+                cp -a "$dst" "$bak" || bak=""
+            fi
+            if [[ -z "$bak" ]]; then
+                rm -f "$tmp_script" "$tmp_sums"
+                error "Failed to snapshot $dst before update; aborting without changes."
+                return 1
+            fi
+            backups+=("$bak")
+        else
+            backups+=("")
+        fi
+    done
+
+    local wp_snapshot="" wp_snapshot_sudo=false
+    if run_q "test -f $(quote_sh "$INSTALL_DIR/webpanel/server.py")"; then
+        if $REMOTE; then
+            wp_snapshot="$INSTALL_DIR/.webpanel-rollback.$$.$(generate_random_string 8).tar.gz"
+            if ! run "tar -czf $(quote_sh "$wp_snapshot") -C $(quote_sh "$INSTALL_DIR") webpanel && chmod 600 $(quote_sh "$wp_snapshot")"; then
+                wp_snapshot=""
+            fi
+        else
+            wp_snapshot=$(mktemp /tmp/3xui-wp-rollback.XXXXXX.tar.gz) || wp_snapshot=""
+            if [[ -n "$wp_snapshot" ]]; then
+                chmod 600 "$wp_snapshot" 2>/dev/null || true
+                if tar -czf "$wp_snapshot" -C "$INSTALL_DIR" webpanel 2>/dev/null; then
+                    :
+                elif command -v sudo >/dev/null 2>&1 && sudo tar -czf "$wp_snapshot" -C "$INSTALL_DIR" webpanel 2>/dev/null; then
+                    wp_snapshot_sudo=true
+                else
+                    rm -f "$wp_snapshot"
+                    wp_snapshot=""
+                fi
+            fi
+        fi
+        if [[ -z "$wp_snapshot" ]]; then
+            for bak in "${backups[@]}"; do [[ -n "$bak" ]] && rm -f "$bak" 2>/dev/null || true; done
+            rm -f "$tmp_script" "$tmp_sums"
+            error "Failed to snapshot WebPanel before update; aborting without changes."
+            return 1
+        fi
+    fi
+
+    _self_update_rollback() {
+        local j rb_dst rb_bak rb_fail=0
+        for (( j=${#targets[@]}-1; j>=0; j-- )); do
+            rb_dst="${targets[$j]}"
+            rb_bak="${backups[$j]}"
+            if [[ -n "$rb_bak" ]]; then
+                _atomic_replace_file "$rb_bak" "$rb_dst" 755 "${target_sudo[$j]}" || rb_fail=1
+            else
+                if [[ "${target_sudo[$j]}" == "true" ]]; then
+                    sudo rm -f "$rb_dst" || rb_fail=1
+                else
+                    rm -f "$rb_dst" || rb_fail=1
+                fi
+            fi
+        done
+        if [[ -n "$wp_snapshot" ]]; then
+            if $REMOTE; then
+                run "tar --no-same-owner --no-same-permissions -xzf $(quote_sh "$wp_snapshot") -C $(quote_sh "$INSTALL_DIR")" || rb_fail=1
+            elif $wp_snapshot_sudo; then
+                sudo tar --no-same-owner --no-same-permissions -xzf "$wp_snapshot" -C "$INSTALL_DIR" || rb_fail=1
+            else
+                tar --no-same-owner --no-same-permissions -xzf "$wp_snapshot" -C "$INSTALL_DIR" || rb_fail=1
+            fi
+        fi
+        (( rb_fail == 0 ))
+    }
+    _self_update_cleanup() {
+        local cb
+        for cb in "${backups[@]}"; do
+            [[ -n "$cb" ]] && { rm -f "$cb" 2>/dev/null || sudo rm -f "$cb" 2>/dev/null || true; }
+        done
+        if [[ -n "$wp_snapshot" ]]; then
+            if $REMOTE; then
+                run_q "rm -f $(quote_sh "$wp_snapshot")" || true
+            else
+                rm -f "$wp_snapshot" 2>/dev/null || sudo rm -f "$wp_snapshot" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$tmp_script" "$tmp_sums"
+    }
+
+    local updated=false update_failed=false
+    for (( i=0; i<${#targets[@]}; i++ )); do
+        if _atomic_replace_file "$tmp_script" "${targets[$i]}" 755 "${target_sudo[$i]}"; then
+            updated=true
+        else
+            error "Failed to update ${targets[$i]}"
+            update_failed=true
+            break
+        fi
+    done
+
+    local wp_sync_rc=0
+    if ! $update_failed && run_q "test -f $(quote_sh "$INSTALL_DIR/webpanel/server.py")"; then
+        _sync_webpanel_from_ref "$target_ref" "$tmp_sums" "$tmp_script" "$require_sums" "$target_ver" || wp_sync_rc=1
+    fi
+
+    if $update_failed || (( wp_sync_rc != 0 )); then
+        if _self_update_rollback; then
+            error "Update failed; all targets rolled back to v${DEPLOY_VERSION}."
+        else
+            error "Update failed AND rollback was incomplete; inspect ${targets[*]} and $INSTALL_DIR/webpanel manually."
+        fi
+        _self_update_cleanup
+        return 1
+    fi
+
+    _self_update_cleanup
     if $updated; then
         printf 'UPDATED_FROM=%s\nUPDATED_TO=%s\nUPDATED_REF=%s\n' "$DEPLOY_VERSION" "$new_ver" "$target_ref"
         success "Updated 3xui-deploy: v${DEPLOY_VERSION} -> v${new_ver} (${target_ref})"
@@ -10121,6 +10987,10 @@ main() {
                 FORCE_COMPAT=true
                 shift
                 ;;
+            --allow-default-credentials)
+                ALLOW_DEFAULT_CREDS=true
+                shift
+                ;;
             --check|--force|-f)
                 if [[ -n "$cli_cmd" ]]; then
                     cli_args+=("$1")
@@ -10164,8 +11034,13 @@ main() {
         case "$cli_cmd" in
             help)         usage; exit 0 ;;
             version)      deploy_version_cmd ${cli_args[@]+"${cli_args[@]}"}; exit $? ;;
-            self-install) self_install; exit $? ;;
-            self-update)  self_update ${cli_args[@]+"${cli_args[@]}"}; exit $? ;;
+            self-install)
+                $REMOTE && warn "self-install always installs on this local machine; -r is ignored for it."
+                acquire_operation_lock || exit 1
+                self_install; exit $? ;;
+            self-update)
+                acquire_operation_lock || exit 1
+                self_update ${cli_args[@]+"${cli_args[@]}"}; exit $? ;;
         esac
 
         local _needs_tty=false
@@ -10186,6 +11061,12 @@ main() {
             init_master_connection || exit 1
         else
             ensure_local_privileges
+        fi
+
+        # Serialize mutating operations locally (B-06). Remote mode is
+        # skipped inside acquire_operation_lock (it would lock the wrong host).
+        if _is_mutating_cli "$cli_cmd" "$cli_arg"; then
+            acquire_operation_lock || exit 1
         fi
 
         case "$cli_cmd" in

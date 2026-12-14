@@ -4,12 +4,12 @@
 
 The arrow-key TUI (`tui_select`) automatically sizes to your terminal height and supports:
 
-- `↑` / `↓` or `k` / `j` — Move selection up/down (wraps around; skips section headers)
-- `1`–`9` — Jump directly to the 1st–9th selectable option
-- `g` / `Home` and `G` / `End` — Jump to top or bottom
-- `PageUp` / `PageDown` — Scroll by page
-- `Enter` — Execute selected item
-- `q` / `Esc` — Back / Exit
+- `↑` / `↓` or `k` / `j`: Move selection up/down (wraps around; skips section headers)
+- `1`–`9`: Jump directly to the 1st–9th selectable option
+- `g` / `Home` and `G` / `End`: Jump to top or bottom
+- `PageUp` / `PageDown`: Scroll by page
+- `Enter`: Execute selected item
+- `q` / `Esc`: Back / Exit
 
 ---
 
@@ -33,7 +33,7 @@ Use **Target & SSH manager → Install SSH public key & clear saved password** t
 
 ## Deployment, Forward Compatibility, Upgrades & Rollbacks
 
-1. **Deploy / Install**: Installs Docker + Compose plugin if missing, lets you choose **SQLite** or **PostgreSQL**, fetches the latest release tag from `mhsanaei/3x-ui`, generates `/opt/3x-ui/compose.yaml` (and `.env` for PostgreSQL), starts containers, and runs the optional **Post-Deploy Hardening** wizard.
+1. **Deploy / Install**: Installs Docker + Compose plugin if missing, lets you choose **SQLite** or **PostgreSQL**, fetches the latest release tag from `mhsanaei/3x-ui` (refusing versions outside the supported compatibility range unless `--force-compat`), generates `/opt/3x-ui/compose.yaml` (and `.env` for PostgreSQL), starts containers, and runs the optional **Post-Deploy Hardening** wizard. Headless deploy (`deploy sqlite|postgres`, or `-y`) exits non-zero if panel verification fails or if default `admin / admin` credentials remain; pass `--allow-default-credentials` (or set `XUI_ALLOW_DEFAULT_CREDENTIALS=1`) only if you will harden immediately afterwards. Redeploy first backs up the existing `compose.yaml`/`.env` (`*.pre-redeploy.*`) and preserves the existing Postgres credentials when `pgdata/` already exists.
 2. **Forward Compatibility (`compat`)**: Run `3xui-deploy compat check`, `compat matrix`, or `compat test <tag>` to inspect the detected 3X-UI release (`v2.x`–`v3.x`), Go binary path, DB schema (`settings` & `inbounds`), and CLI flags. Unsupported versions (`< v2.0.0` or `>= v4.0.0`) are blocked unless `--force-compat` is explicitly passed.
 3. **Safe Updates & Auto-Rollback (`update [tag]`)**: Pulls and preflight-checks the candidate image *before* modifying `compose.yaml`, saves `compose.yaml.bak` + a `pre_update` archive, updates containers, verifies DB schema and live panel/subscription endpoints, and automatically rolls back to `compose.yaml.bak` if startup or verification fails.
 4. **Structured Logging (`logs deploy`)**: Staged operational logs (`INFO`, `OK`, `WARN`, `ERROR`, `CRITICAL`) with automatic secret redaction are written to `$INSTALL_DIR/logs/3xui-deploy.log` (or `~/.3xui-deploy.log`).
@@ -42,6 +42,8 @@ Use **Target & SSH manager → Install SSH public key & clear saved password** t
 Environment overrides:
 - `XUI_INSTALL_DIR` (or `-d, --dir`): default `/opt/3x-ui`
 - `XUI_BACKUP_DIR`: default `/opt/3x-ui-backups`
+- `XUI_ALLOW_DEFAULT_CREDENTIALS=1`: allow `deploy` to succeed with default credentials (see above)
+- `XUI_DISABLE_OP_LOCK=1`: disable the local `flock` operation lock for mutating CLI commands
 
 ---
 
@@ -81,15 +83,16 @@ Under **Reverse proxy (Caddy)** (`manage.sh proxy`), `manage.sh` runs `caddy:2-a
 When you configure a panel domain via `proxy setup` (or set `webDomain` in Panel Settings and enable proxy), `3xui-deploy` automatically installs and starts the standalone **Web Management Panel** (`3xui-deploy-web.service`):
 
 - **Exclusive Domain & Dedicated Path**: Bound strictly to `127.0.0.1` (`2059`) and reverse-proxied exclusively under the main panel domain (`https://panel.example.com/deploy/`), automatically selecting a non-overlapping path if `/deploy/` collides with existing panel/subscription routes. Never mounted on dedicated subscription domains (`sub.example.com`).
-- **Mobile-First Responsive Interface**: Responsive drawer + sticky mobile bottom navigation, touch-sized controls, semantic progress meters, confirmation dialogs (with typed confirmation phrases for high-risk actions), and a **Live Operation Console** streaming real-time SSE output with automatic polling fallback.
+- **Field-Manual Interface**: A "field manual / signal schematic" design system (cool paper, ink-black editorial serif headlines, numbered index navigation 01-08, ruled ledger sections, one vermilion signal accent) with a carbon-copy dark theme. The theme follows your OS preference by default and the toggle persists. Fully responsive from 360px phones (drawer + ruled bottom navigation, 44px touch targets) to large desktops, with confirmation dialogs (typed confirmation phrases for high-risk actions) and a **Live Operation Console** streaming real-time SSE output with automatic polling fallback.
+- **Command Palette, Alerts & Profile**: Press **Ctrl+K** (or use the topbar search line) to jump to any of the 8 sections or run real actions (refresh, operation console, theme toggle, backup now, sign out). The alerts bell shows live health and certificate-expiry state; the operator profile menu shows the panel domain and version and links to settings, theme, and sign out.
 - **Capabilities**:
   - **Dashboard**: Deployment health status, CPU/RAM/Disk/TCP BBR gauges, live `3xui_*` container stats, copyable URLs, TLS health summary, and recent operations.
   - **SSL Certificates**: Inspect installed & Caddy ACME certs (SANs, expiry, issuer, days remaining), issue Let's Encrypt certs (`certbot standalone`), generate ECDSA P-256 self-signed certs, renew or force-renew, apply certs to Caddy/Panel, and revoke/delete certificates safely.
-  - **Domains & Network**: Reconfigure Caddy reverse proxy domains/ports/subscription modes with atomic rollback, tune 3X-UI `listenIP`/`port`/`webBasePath`/`webDomain`/credentials/2FA, run DNS A/AAAA checks against host public IP, enable TCP BBR sysctl tuning, and manage UFW/Firewalld port rules (with SSH/proxy lockout protection).
+  - **Domains & Network**: Reconfigure Caddy reverse proxy domains/ports/subscription modes with atomic rollback (unknown subscription modes are rejected with a validation error, never silently coerced), tune 3X-UI `listenIP`/`port`/`webBasePath`/`webDomain`/credentials/2FA, run DNS A/AAAA checks against host public IP, enable TCP BBR sysctl tuning, and manage UFW/Firewalld port rules (with SSH/proxy lockout protection).
   - **Decoy & Stealth, Inbounds & Audit**: Manage decoy themes and probe-redirection rules + simulator, inspect Xray inbounds and Xray Core status, and run security audits.
   - **Deploy, Backups, Logs & History**: Deploy/redeploy SQLite or PostgreSQL stacks, run compatibility preflight checks, perform rollback-safe updates, create/restore/prune backups, configure daily backup cron schedules, update GeoIP/GeoSite datasets, filter 6 log sources, and inspect persistent operation history.
 - **CLI Commands**: `webpanel enable`, `webpanel status`, `webpanel reset-password`, `webpanel update-settings`, `webpanel logs`, `webpanel disable`.
-- **Versioning & Full-Stack Self-Update**: Run `3xui-deploy --version`, `3xui-deploy version --check`, or `3xui-deploy self-update [vX.Y.Z|main|--check|--force]` (or use **Deploy & Updates → 3xui-deploy Version & Self-Update** in the WebPanel). `self-update` tracks GitHub Releases (falling back to `main`), verifies `SHA256SUMS.txt` when present, updates `manage.sh` + `/usr/local/bin/3xui-deploy` + all installed WebPanel files atomically, and schedules a clean `3xui-deploy-web` service reload.
+- **Versioning & Full-Stack Self-Update**: Run `3xui-deploy --version`, `3xui-deploy version --check`, or `3xui-deploy self-update [vX.Y.Z|main|--check|--force]` (or use **Deploy & Updates → 3xui-deploy Version & Self-Update** in the WebPanel). `self-update` tracks GitHub Releases (falling back to `main`), requires `SHA256SUMS.txt` verification for release refs (missing sums abort unless `--force`; a present sums file is always enforced), verifies the downloaded version matches the requested ref, updates `manage.sh` + `/usr/local/bin/3xui-deploy` + all installed WebPanel files atomically with rollback of all targets on failure, and schedules a clean `3xui-deploy-web` service reload. With `-r`, the CLI script updates locally and only the WebPanel sync targets the remote host; `self-install` always installs locally.
 
 ---
 
@@ -125,8 +128,8 @@ Under **Manage certificates** (`manage.sh certs`):
 
 Under **Backup & restore**:
 
-- **Create backup now**: Takes a consistent SQLite online `.backup` (if `sqlite3` is available in container or host), `pg_dump` (when `3xui_postgres` is running), `cert/`, `compose.yaml`, `.env`, and `pgdata/` into `/opt/3x-ui-backups/backup_<timestamp>.tar.gz` (`chmod 600`). In remote mode, offers immediate SCP download to `./3xui-backups/`.
-- **Restore backup**: Supports choosing from remote archives or uploading a local `.tar.gz` file. Creates a `pre_restore_<timestamp>.tar.gz` safety snapshot before replacing `db/`, `cert/`, `pgdata/` (or restoring `postgres_dump.sql` if `pgdata/` is absent).
+- **Create backup now**: Takes a consistent SQLite online `.backup` (if `sqlite3` is available in container or host), `pg_dump` (when `3xui_postgres` is running), `cert/`, `caddy/`, WebPanel `webpanel.conf`/`auth.json`, `compose.yaml`, and `.env` into a uniquely named `/opt/3x-ui-backups/backup_<timestamp>_<unique>.tar.gz` (`chmod 600`). A failed `.backup`/`pg_dump` fails the backup (no archive kept, nothing pruned), and the archive is verified before success is reported. In remote mode, offers immediate SCP download to `./3xui-backups/`.
+- **Restore backup**: Supports choosing from remote archives or uploading a local `.tar.gz` file. Creates a `pre_restore_<timestamp>_<unique>.tar.gz` safety snapshot first and aborts if it fails. The archive is safely extracted and its `compose.yaml` screened for host-level access (`privileged`, host networking, dangerous bind mounts, `docker.sock`) before containers are stopped; dangerous settings require explicit confirmation (the stock stack uses `network_mode: host`, so normal restores ask; `-y` auto-approves). Then replaces `db/`, `cert/`, `pgdata/` (or restores `postgres_dump.sql` if `pgdata/` is absent), reporting failure (non-zero) if container start or dump import fails.
 - **Scheduled daily backup (cron)**: Installs `/usr/local/bin/3xui-auto-backup.sh` and `/etc/cron.d/3xui-backup` at your chosen UTC/server hour with configurable retention (default `7` archives).
 - **Prune old backups**: Retains the newest `N` archives and removes older tarballs.
 

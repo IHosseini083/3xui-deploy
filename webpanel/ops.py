@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import ipaddress
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from collections import deque
+from contextlib import contextmanager
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +55,33 @@ LIFECYCLE_ACTIONS: dict[str, list[str]] = {
 }
 
 GEO_SCOPES = frozenset({"std", "ir", "ru", "all"})
+
+
+class JobQueueFull(Exception):
+    """Raised when the bounded async job queue is full (H4 -> HTTP 429)."""
+
+
+class OpBusy(Exception):
+    """Raised when a synchronous operation cannot start in time (H4 -> 503)."""
+
+
+# Session identity of the HTTP request currently dispatching on this
+# thread/context, captured by start_job so a queued job can re-validate
+# that its session is still alive before executing (M3).
+_actor_token_hash: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "webpanel_actor_token_hash", default=""
+)
+_in_async_job: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "webpanel_in_async_job", default=False
+)
+
+
+def set_actor_context(token_hash: str) -> contextvars.Token:
+    return _actor_token_hash.set(token_hash or "")
+
+
+def clear_actor_context(token: contextvars.Token) -> None:
+    _actor_token_hash.reset(token)
 
 
 def strip_ansi(text: str) -> str:
@@ -232,14 +263,26 @@ class DeployOps:
 
     MAX_HISTORY_ITEMS = 100
     MAX_JOB_LINES = 600
+    MAX_ACTIVE_JOBS = 5  # 1 running + up to 4 queued (H4)
+    MAX_QUEUE_WAIT_SEC = 600
+    MAX_OUTPUT_CHARS = 1024 * 1024
+    SYNC_OP_WAIT_SEC = 30
 
     def __init__(self, install_dir: str, backup_dir: str, manage_script: str) -> None:
         self.install_dir = install_dir
         self.backup_dir = backup_dir
         self.manage_script = manage_script
-        self._op_lock = threading.Lock()
-        self._probe_lock = threading.Lock()
+        # Lock ordering (H2): _probe_lock may be held while acquiring
+        # _op_lock, never the reverse. Both are RLocks so a probe-config
+        # transaction can re-enter check_and_update_probe_state.
+        self._op_lock = threading.RLock()
+        self._probe_lock = threading.RLock()
         self._jobs_lock = threading.RLock()
+        self._job_exec_lock = threading.Lock()
+        # Bound concurrent manage.sh/helper subprocesses (H4/M7).
+        self._proc_semaphore = threading.BoundedSemaphore(6)
+        # Callable(token_hash) -> bool, wired by the server (M3).
+        self.session_validator = None  # Callable[[str], bool] | None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_conds: dict[str, threading.Condition] = {}
         self._pub_ip_cache: dict[str, Any] = {"ts": -1000.0, "v4": "", "v6": ""}
@@ -284,11 +327,51 @@ class DeployOps:
                 raw = json.load(fh)
             if not isinstance(raw, list):
                 return
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with self._jobs_lock:
                 for entry in raw[: self.MAX_HISTORY_ITEMS]:
-                    if isinstance(entry, dict) and entry.get("id"):
-                        entry.setdefault("lines", [])
-                        self._jobs[str(entry["id"])] = entry
+                    if not isinstance(entry, dict) or not entry.get("id"):
+                        continue
+                    # Normalize every field: malformed history must not
+                    # crash jobs endpoints, and stale secrets are redacted.
+                    status = str(entry.get("status") or "failed")
+                    summary = auth.sanitize_log_text(str(entry.get("summary") or ""))
+                    finished_at = str(entry.get("finished_at") or "")
+                    if status not in ("succeeded", "failed"):
+                        # Was queued/running when the process died (M4):
+                        # terminal now, so SSE/polling cannot stream forever.
+                        status = "failed"
+                        summary = summary or "Interrupted by server restart."
+                        finished_at = finished_at or now_iso
+                    raw_lines = entry.get("lines") if isinstance(entry.get("lines"), list) else []
+                    lines = [
+                        auth.sanitize_log_text(str(ln)) for ln in raw_lines[-120:]
+                    ]
+                    try:
+                        progress = max(0, min(100, int(entry.get("progress", 100))))
+                    except (TypeError, ValueError):
+                        progress = 100
+                    try:
+                        duration_ms = int(entry.get("duration_ms", 0))
+                    except (TypeError, ValueError):
+                        duration_ms = 0
+                    rc = entry.get("returncode")
+                    self._jobs[str(entry["id"])] = {
+                        "id": str(entry["id"]),
+                        "type": auth.sanitize_log_text(str(entry.get("type") or "unknown")),
+                        "title": auth.sanitize_log_text(str(entry.get("title") or "Operation")),
+                        "actor": auth.sanitize_log_text(str(entry.get("actor") or "admin")),
+                        "status": status,
+                        "stage": "completed" if status == "succeeded" else "failed",
+                        "progress": progress,
+                        "started_at": str(entry.get("started_at") or ""),
+                        "finished_at": finished_at,
+                        "duration_ms": duration_ms,
+                        "returncode": rc if isinstance(rc, int) else None,
+                        "summary": summary,
+                        "lines": lines,
+                        "meta": entry.get("meta") if isinstance(entry.get("meta"), dict) else {},
+                    }
         except Exception:  # noqa: BLE001
             pass
 
@@ -299,39 +382,54 @@ class DeployOps:
                 key=lambda j: str(j.get("started_at", "")),
                 reverse=True,
             )[: self.MAX_HISTORY_ITEMS]
-            # Keep compact persisted history (truncate stored output lines to last 120)
             serializable = []
             for item in items:
-                copy_item = dict(item)
-                lines = list(copy_item.get("lines") or [])
-                if len(lines) > 120:
-                    copy_item["lines"] = lines[-120:]
+                copy_item = {
+                    k: v for k, v in item.items() if not k.startswith("_")
+                }
+                # Redact at the persistence choke point as well (H3).
+                copy_item["lines"] = [
+                    auth.sanitize_log_text(str(ln))
+                    for ln in list(copy_item.get("lines") or [])[-120:]
+                ]
+                copy_item["summary"] = auth.sanitize_log_text(
+                    str(copy_item.get("summary") or "")
+                )
+                copy_item["title"] = auth.sanitize_log_text(
+                    str(copy_item.get("title") or "")
+                )
                 serializable.append(copy_item)
         try:
             _atomic_write_json_file(self.ops_history_path, serializable, mode=0o600)
         except OSError:
             pass
 
+    _SECRET_ENV_RE = re.compile(
+        r"(PASSWORD|PASSWD|TOKEN|SECRET|DSN|API_KEY|PRIVATE|SSH_PASS|CREDENTIAL)",
+        re.IGNORECASE,
+    )
+
     def _build_manage_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
-        env = dict(os.environ)
+        # Scrub secret-looking variables inherited from the service
+        # environment and pin PATH to standard locations (L4).
+        env = {
+            k: v for k, v in os.environ.items() if not self._SECRET_ENV_RE.search(k)
+        }
         if not env.get("HOME"):
             home_dir = os.path.expanduser("~")
             if not home_dir or home_dir == "~":
                 home_dir = "/root" if os.path.isdir("/root") else tempfile.gettempdir()
             env["HOME"] = home_dir
-        std_bins = [
-            "/usr/local/sbin",
-            "/usr/local/bin",
-            "/usr/sbin",
-            "/usr/bin",
-            "/sbin",
-            "/bin",
-        ]
-        path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-        for sb in std_bins:
-            if sb not in path_parts:
-                path_parts.append(sb)
-        env["PATH"] = os.pathsep.join(path_parts)
+        env["PATH"] = os.pathsep.join(
+            [
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            ]
+        )
         env["NO_COLOR"] = "1"
         env["WEBPANEL_NO_SELF_RESTART"] = "1"
         env["XUI_INSTALL_DIR"] = self.install_dir
@@ -341,15 +439,216 @@ class DeployOps:
             env.update(extra_env)
         return env
 
-    def _run_manage(
+    @staticmethod
+    def _kill_process_group(proc: subprocess.Popen) -> None:
+        """Kill the whole process group so grandchildren cannot outlive
+        a timeout and keep mutating state after the op lock is released (M8)."""
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def _run_simple(
         self,
-        args: list[str],
-        timeout: int = 180,
-        stdin_text: str | None = None,
+        argv: list[str],
+        timeout: int = 10,
+        env: dict[str, str] | None = None,
+        stderr_to_stdout: bool = False,
+        **_ignored: Any,
+    ) -> subprocess.CompletedProcess:
+        """Bounded helper subprocess: own process group, group kill on
+        timeout, capped + redacted output (M8/H3)."""
+        if env is None:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not self._SECRET_ENV_RE.search(k)
+            }
+            env["PATH"] = os.pathsep.join(
+                ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+            )
+        if not self._proc_semaphore.acquire(timeout=15):
+            return subprocess.CompletedProcess(argv, 75, stdout="Too many concurrent operations.")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if stderr_to_stdout else subprocess.DEVNULL,
+                env=env,
+                shell=False,
+                start_new_session=True,
+            )
+            try:
+                out_bytes, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._kill_process_group(proc)
+                try:
+                    out_bytes, _ = proc.communicate(timeout=5)
+                except Exception:  # noqa: BLE001
+                    out_bytes = b""
+                text = auth.sanitize_output_text(
+                    strip_ansi((out_bytes or b"")[-262144:].decode("utf-8", "replace"))
+                )
+                return subprocess.CompletedProcess(argv, 124, stdout=text)
+            text = auth.sanitize_output_text(
+                strip_ansi((out_bytes or b"")[-262144:].decode("utf-8", "replace"))
+            )
+            return subprocess.CompletedProcess(argv, proc.returncode, stdout=text)
+        finally:
+            self._proc_semaphore.release()
+
+    @contextmanager
+    def _op_locked(self):
+        """Acquire _op_lock with a bound (H4).
+
+        Synchronous callers wait at most SYNC_OP_WAIT_SEC, then get OpBusy
+        (-> 503) instead of queueing unboundedly behind a long deploy.
+        Async job workers may wait for the queue bound.
+        """
+        wait = self.MAX_QUEUE_WAIT_SEC if _in_async_job.get() else self.SYNC_OP_WAIT_SEC
+        if not self._op_lock.acquire(timeout=wait):
+            raise OpBusy("Another operation is in progress; retry shortly.")
+        try:
+            yield
+        finally:
+            self._op_lock.release()
+
+    def _exec_process(
+        self,
+        cmd: list[str],
+        env: dict[str, str],
+        timeout: int,
+        stdin_text: str | None,
+        on_line: Callable[[str], None] | None,
     ) -> tuple[int, str]:
-        if not os.path.isfile(self.manage_script):
-            return 127, f"Manager script not found at {self.manage_script}"
-        cmd = [
+        """Run a process with bounded, redacted, line-wise output capture.
+
+        This is the single choke point for manage.sh output (H3): every
+        line is sanitized before it is collected, streamed, returned, or
+        persisted. Output retention is capped (tail) and a single line
+        cannot grow memory without bound (M8). Timeout kills the whole
+        process group.
+        """
+        if not self._proc_semaphore.acquire(timeout=60):
+            msg = "Too many concurrent operations; retry shortly."
+            if on_line:
+                on_line(msg)
+            return 75, msg
+        try:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    shell=False,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                msg = f"Execution dependency missing: {exc}"
+                if on_line:
+                    on_line(msg)
+                return 127, msg
+            except Exception as exc:  # noqa: BLE001
+                msg = f"Operation error: {exc}"
+                if on_line:
+                    on_line(msg)
+                return 1, msg
+
+            timed_out = threading.Event()
+            deadline = time.monotonic() + timeout
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                self._kill_process_group(proc)
+
+            timer = threading.Timer(timeout, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            if stdin_text is not None and proc.stdin is not None:
+                # Write stdin concurrently so a child emitting output
+                # before reading stdin cannot deadlock us (M8).
+                def _write_stdin() -> None:
+                    try:
+                        proc.stdin.write(stdin_text.encode("utf-8"))
+                        proc.stdin.close()
+                    except (OSError, ValueError):
+                        pass
+
+                threading.Thread(target=_write_stdin, daemon=True).start()
+
+            collected: deque[str] = deque()
+            collected_chars = 0
+
+            def _emit(raw_line: str) -> None:
+                nonlocal collected_chars
+                clean = auth.sanitize_output_text(strip_ansi(raw_line))
+                collected.append(clean)
+                collected_chars += len(clean) + 1
+                while collected_chars > self.MAX_OUTPUT_CHARS and len(collected) > 1:
+                    collected_chars -= len(collected.popleft()) + 1
+                if on_line:
+                    on_line(clean)
+
+            saw_trailing_newline = False
+            try:
+                assert proc.stdout is not None
+                buffer = b""
+                discarding = False
+                while True:
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    while b"\n" in buffer:
+                        raw, buffer = buffer.split(b"\n", 1)
+                        saw_trailing_newline = True
+                        if discarding:
+                            discarding = False
+                            continue
+                        _emit(raw.decode("utf-8", "replace").rstrip("\r"))
+                    if len(buffer) > 16384:
+                        if not discarding:
+                            _emit(
+                                buffer[:8192].decode("utf-8", "replace")
+                                + " [line truncated]"
+                            )
+                        buffer = b""
+                        discarding = True
+                    if buffer:
+                        saw_trailing_newline = False
+                if buffer and not discarding:
+                    _emit(buffer.decode("utf-8", "replace").rstrip("\r"))
+                proc.stdout.close()
+                try:
+                    rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    self._kill_process_group(proc)
+                    rc = proc.wait()
+            finally:
+                timer.cancel()
+
+            if timed_out.is_set():
+                msg = f"Operation timed out after {timeout}s."
+                _emit(msg)
+                return 124, "\n".join(collected)
+            out = "\n".join(collected)
+            if saw_trailing_newline and out:
+                out += "\n"
+            return rc, out
+        finally:
+            self._proc_semaphore.release()
+
+    def _manage_cmd(self, args: list[str]) -> list[str]:
+        return [
             "bash",
             self.manage_script,
             "--local",
@@ -358,28 +657,19 @@ class DeployOps:
             self.install_dir,
             *args,
         ]
-        env = self._build_manage_env()
-        try:
-            proc = subprocess.run(
-                cmd,
-                check=False,
-                input=stdin_text,
-                stdin=None if stdin_text is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-                env=env,
-                shell=False,
-            )
-            cleaned = strip_ansi(proc.stdout or "")
-            return proc.returncode, cleaned
-        except subprocess.TimeoutExpired:
-            return 124, f"Operation timed out after {timeout}s."
-        except FileNotFoundError as exc:
-            return 127, f"Execution dependency missing: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            return 1, f"Operation error: {exc}"
+
+    def _run_manage(
+        self,
+        args: list[str],
+        timeout: int = 180,
+        stdin_text: str | None = None,
+    ) -> tuple[int, str]:
+        """Run manage.sh; output is always secret-redacted (H3)."""
+        if not os.path.isfile(self.manage_script):
+            return 127, f"Manager script not found at {self.manage_script}"
+        return self._exec_process(
+            self._manage_cmd(args), self._build_manage_env(), timeout, stdin_text, None
+        )
 
     def _run_manage_streaming(
         self,
@@ -388,83 +678,15 @@ class DeployOps:
         timeout: int = 240,
         stdin_text: str | None = None,
     ) -> tuple[int, str]:
+        """Streaming variant; each line is redacted before on_line (H3)."""
         if not os.path.isfile(self.manage_script):
             msg = f"Manager script not found at {self.manage_script}"
             if on_line:
                 on_line(msg)
             return 127, msg
-        cmd = [
-            "bash",
-            self.manage_script,
-            "--local",
-            "--yes",
-            "--dir",
-            self.install_dir,
-            *args,
-        ]
-        env = self._build_manage_env()
-        collected: list[str] = []
-        timed_out = threading.Event()
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=env,
-                shell=False,
-            )
-        except FileNotFoundError as exc:
-            msg = f"Execution dependency missing: {exc}"
-            if on_line:
-                on_line(msg)
-            return 127, msg
-        except Exception as exc:  # noqa: BLE001
-            msg = f"Operation error: {exc}"
-            if on_line:
-                on_line(msg)
-            return 1, msg
-
-        def _kill_on_timeout() -> None:
-            timed_out.set()
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        timer = threading.Timer(timeout, _kill_on_timeout)
-        timer.daemon = True
-        timer.start()
-
-        try:
-            if stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(stdin_text)
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    clean_line = auth.sanitize_log_text(strip_ansi(raw_line.rstrip("\r\n")))
-                    collected.append(clean_line)
-                    if on_line:
-                        on_line(clean_line)
-                proc.stdout.close()
-            rc = proc.wait()
-        finally:
-            timer.cancel()
-
-        if timed_out.is_set():
-            msg = f"Operation timed out after {timeout}s."
-            collected.append(msg)
-            if on_line:
-                on_line(msg)
-            return 124, "\n".join(collected)
-        return rc, "\n".join(collected)
+        return self._exec_process(
+            self._manage_cmd(args), self._build_manage_env(), timeout, stdin_text, on_line
+        )
 
     def _update_job(
         self,
@@ -526,65 +748,81 @@ class DeployOps:
                 cond.notify_all()
 
     def _snapshot_job(self, job: dict[str, Any], since: int = 0) -> dict[str, Any]:
-        lines = list(job.get("lines") or [])
+        lines = [auth.sanitize_log_text(str(ln)) for ln in (job.get("lines") or [])]
         idx = max(0, min(len(lines), int(since)))
+        try:
+            progress = int(job.get("progress", 0))
+        except (TypeError, ValueError):
+            progress = 0
+        try:
+            duration_ms = int(job.get("duration_ms", 0))
+        except (TypeError, ValueError):
+            duration_ms = 0
         return {
-            "id": job["id"],
-            "type": job["type"],
-            "title": job["title"],
+            "id": str(job.get("id", "")),
+            "type": auth.sanitize_log_text(str(job.get("type") or "unknown")),
+            "title": auth.sanitize_log_text(str(job.get("title") or "Operation")),
             "actor": job.get("actor", "admin"),
-            "status": job["status"],
+            "status": job.get("status", "failed"),
             "stage": job.get("stage", "queued"),
-            "progress": int(job.get("progress", 0)),
+            "progress": progress,
             "started_at": job.get("started_at", ""),
             "finished_at": job.get("finished_at", ""),
-            "duration_ms": int(job.get("duration_ms", 0)),
+            "duration_ms": duration_ms,
             "returncode": job.get("returncode"),
-            "summary": job.get("summary", ""),
+            "summary": auth.sanitize_log_text(str(job.get("summary") or "")),
             "meta": dict(job.get("meta") or {}),
             "total_lines": len(lines),
             "next_index": len(lines),
             "lines": lines[idx:],
         }
 
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_jobs(self, limit: int = 50, actor: str | None = None) -> list[dict[str, Any]]:
         with self._jobs_lock:
             ordered = sorted(
-                self._jobs.values(),
+                (
+                    j
+                    for j in self._jobs.values()
+                    if actor is None or j.get("actor") == actor
+                ),
                 key=lambda j: str(j.get("started_at", "")),
                 reverse=True,
             )[: max(1, min(100, int(limit)))]
             return [
                 {
-                    "id": j["id"],
-                    "type": j["type"],
-                    "title": j["title"],
+                    "id": str(j.get("id", "")),
+                    "type": auth.sanitize_log_text(str(j.get("type") or "unknown")),
+                    "title": auth.sanitize_log_text(str(j.get("title") or "Operation")),
                     "actor": j.get("actor", "admin"),
-                    "status": j["status"],
+                    "status": j.get("status", "failed"),
                     "stage": j.get("stage", ""),
-                    "progress": int(j.get("progress", 0)),
+                    "progress": int(j.get("progress", 0) or 0),
                     "started_at": j.get("started_at", ""),
                     "finished_at": j.get("finished_at", ""),
-                    "duration_ms": int(j.get("duration_ms", 0)),
+                    "duration_ms": int(j.get("duration_ms", 0) or 0),
                     "returncode": j.get("returncode"),
-                    "summary": j.get("summary", ""),
+                    "summary": auth.sanitize_log_text(str(j.get("summary") or "")),
                     "line_count": len(j.get("lines") or []),
                     "meta": dict(j.get("meta") or {}),
                 }
                 for j in ordered
             ]
 
-    def get_job(self, job_id: str, since: int = 0) -> dict[str, Any] | None:
+    def get_job(
+        self, job_id: str, since: int = 0, actor: str | None = None
+    ) -> dict[str, Any] | None:
         with self._jobs_lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or (actor is not None and job.get("actor") != actor):
                 return None
             return self._snapshot_job(job, since=since)
 
-    def wait_for_job_update(self, job_id: str, after_index: int, timeout: float = 10.0) -> dict[str, Any] | None:
+    def wait_for_job_update(
+        self, job_id: str, after_index: int, timeout: float = 10.0, actor: str | None = None
+    ) -> dict[str, Any] | None:
         with self._jobs_lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or (actor is not None and job.get("actor") != actor):
                 return None
             if len(job.get("lines") or []) > after_index or job.get("status") in ("succeeded", "failed"):
                 return self._snapshot_job(job, since=after_index)
@@ -593,7 +831,9 @@ class DeployOps:
                 return self._snapshot_job(job, since=after_index)
             cond.wait(timeout=timeout)
             job = self._jobs.get(job_id)
-            return self._snapshot_job(job, since=after_index) if job else None
+            if not job or (actor is not None and job.get("actor") != actor):
+                return None
+            return self._snapshot_job(job, since=after_index)
 
     def start_job(
         self,
@@ -602,12 +842,21 @@ class DeployOps:
         actor: str,
         runner: Callable[[Callable[[str], None]], dict[str, Any]],
     ) -> dict[str, Any]:
+        """Enqueue an async job in the bounded queue (H4).
+
+        Raises JobQueueFull (-> HTTP 429) when MAX_ACTIVE_JOBS jobs are
+        already queued/running, so threads and queued destructive
+        operations cannot grow without bound. A queued job re-validates
+        its actor's session before executing and expires if it waits too
+        long (M3).
+        """
         job_id = uuid.uuid4().hex[:12]
         now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        actor_token_hash = _actor_token_hash.get()
         job_record: dict[str, Any] = {
             "id": job_id,
             "type": job_type,
-            "title": title,
+            "title": auth.sanitize_log_text(title),
             "actor": actor or "admin",
             "status": "queued",
             "stage": "queued",
@@ -622,9 +871,17 @@ class DeployOps:
             "_started_mono": time.monotonic(),
         }
         with self._jobs_lock:
+            active = sum(
+                1
+                for j in self._jobs.values()
+                if j.get("status") in ("queued", "running")
+            )
+            if active >= self.MAX_ACTIVE_JOBS:
+                raise JobQueueFull(
+                    f"Job queue is full ({self.MAX_ACTIVE_JOBS} active jobs); retry shortly."
+                )
             self._jobs[job_id] = job_record
             self._job_conds[job_id] = threading.Condition(self._jobs_lock)
-            # Keep memory bounded
             if len(self._jobs) > self.MAX_HISTORY_ITEMS:
                 done_keys = sorted(
                     [k for k, v in self._jobs.items() if v.get("status") in ("succeeded", "failed")],
@@ -638,49 +895,68 @@ class DeployOps:
         def _emit(line: str) -> None:
             self._update_job(job_id, append_line=line)
 
+        def _fail(summary: str) -> None:
+            _emit(f"[ERROR] {summary}")
+            self._update_job(
+                job_id,
+                status="failed",
+                stage="failed",
+                progress=100,
+                returncode=1,
+                summary=summary,
+                finished=True,
+            )
+
         def _worker() -> None:
-            self._update_job(job_id, status="running", stage="running", progress=12, summary=f"Running {title}...")
+            # Serialize async jobs and bound queue wait (H4/M3).
+            if not self._job_exec_lock.acquire(timeout=self.MAX_QUEUE_WAIT_SEC):
+                _fail("Queued job expired before execution.")
+                return
             try:
-                res = runner(_emit)
-                ok = bool(res.get("ok", False))
-                rc = int(res.get("returncode", 0 if ok else 1))
-                with self._jobs_lock:
-                    cur_lines = list(self._jobs.get(job_id, {}).get("lines") or [])
-                if not cur_lines and res.get("output"):
-                    for ln in str(res["output"]).splitlines():
-                        _emit(ln)
+                _in_async_job.set(True)
+                if actor_token_hash and self.session_validator is not None:
+                    try:
+                        still_valid = bool(self.session_validator(actor_token_hash))
+                    except Exception:  # noqa: BLE001
+                        still_valid = False
+                    if not still_valid:
+                        _fail("Session expired or was revoked before the job started.")
+                        return
+                self._update_job(job_id, status="running", stage="running", progress=12, summary=f"Running {title}...")
+                try:
+                    res = runner(_emit)
+                    ok = bool(res.get("ok", False))
+                    rc = int(res.get("returncode", 0 if ok else 1))
                     with self._jobs_lock:
                         cur_lines = list(self._jobs.get(job_id, {}).get("lines") or [])
-                summary = str(res.get("summary") or _summarize_command_output(rc, cur_lines, title))
-                meta = dict(res.get("meta") or {})
-                if res.get("new_webpanel_url"):
-                    meta["new_webpanel_url"] = res["new_webpanel_url"]
-                for mk in ("updated_from", "updated_to", "updated_ref", "restart_required"):
-                    if mk in res and res[mk] not in (None, ""):
-                        meta[mk] = res[mk]
-                self._update_job(
-                    job_id,
-                    status="succeeded" if ok else "failed",
-                    stage="completed" if ok else "failed",
-                    progress=100,
-                    returncode=rc,
-                    summary=summary,
-                    meta_update=meta,
-                    finished=True,
-                )
-                if ok and meta.get("restart_required"):
-                    self._schedule_webpanel_restart()
-            except Exception as exc:  # noqa: BLE001
-                _emit(f"[ERROR] {exc}")
-                self._update_job(
-                    job_id,
-                    status="failed",
-                    stage="failed",
-                    progress=100,
-                    returncode=1,
-                    summary=str(exc),
-                    finished=True,
-                )
+                    if not cur_lines and res.get("output"):
+                        for ln in str(res["output"]).splitlines()[-600:]:
+                            _emit(ln)
+                        with self._jobs_lock:
+                            cur_lines = list(self._jobs.get(job_id, {}).get("lines") or [])
+                    summary = str(res.get("summary") or _summarize_command_output(rc, cur_lines, title))
+                    meta = dict(res.get("meta") or {})
+                    if res.get("new_webpanel_url"):
+                        meta["new_webpanel_url"] = res["new_webpanel_url"]
+                    for mk in ("updated_from", "updated_to", "updated_ref", "restart_required"):
+                        if mk in res and res[mk] not in (None, ""):
+                            meta[mk] = res[mk]
+                    self._update_job(
+                        job_id,
+                        status="succeeded" if ok else "failed",
+                        stage="completed" if ok else "failed",
+                        progress=100,
+                        returncode=rc,
+                        summary=summary,
+                        meta_update=meta,
+                        finished=True,
+                    )
+                    if ok and meta.get("restart_required"):
+                        self._schedule_webpanel_restart()
+                except Exception as exc:  # noqa: BLE001
+                    _fail(auth.sanitize_log_text(str(exc)))
+            finally:
+                self._job_exec_lock.release()
 
         t = threading.Thread(target=_worker, name=f"job-{job_id}", daemon=True)
         t.start()
@@ -705,8 +981,8 @@ class DeployOps:
         duration_ms = int((time.monotonic() - started_mono) * 1000) if started_mono else 0
         rec = {
             "id": job_id,
-            "type": job_type,
-            "title": title,
+            "type": auth.sanitize_log_text(job_type),
+            "title": auth.sanitize_log_text(title),
             "actor": actor or "admin",
             "status": "succeeded" if ok else "failed",
             "stage": "completed" if ok else "failed",
@@ -755,7 +1031,7 @@ class DeployOps:
         if not shutil.which("docker"):
             return []
         try:
-            proc = subprocess.run(
+            proc = self._run_simple(
                 [
                     "docker",
                     "ps",
@@ -791,7 +1067,7 @@ class DeployOps:
                         running_names.append(parts[0])
             if running_names:
                 try:
-                    st = subprocess.run(
+                    st = self._run_simple(
                         [
                             "docker",
                             "stats",
@@ -831,7 +1107,7 @@ class DeployOps:
         v4 = ""
         if shutil.which("curl"):
             try:
-                p = subprocess.run(
+                p = self._run_simple(
                     ["curl", "-4fsS", "--proto", "=https", "--tlsv1.2", "--max-time", "2", "https://api.ipify.org"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -964,7 +1240,7 @@ class DeployOps:
         if not os.path.isfile(cert_path) or not shutil.which("openssl"):
             return info
         try:
-            proc = subprocess.run(
+            proc = self._run_simple(
                 [
                     "openssl",
                     "x509",
@@ -987,7 +1263,7 @@ class DeployOps:
                 shell=False,
             )
             if proc.returncode != 0:
-                proc = subprocess.run(
+                proc = self._run_simple(
                     ["openssl", "x509", "-noout", "-subject", "-issuer", "-dates", "-fingerprint", "-sha256", "-in", cert_path],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -1319,7 +1595,7 @@ class DeployOps:
             return {"ok": False, "returncode": 2, "output": "Invalid 3x-ui tag format."}
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["compat", "test", tag], on_line=emit, timeout=120)
                 else:
@@ -1341,7 +1617,7 @@ class DeployOps:
             return {"ok": False, "returncode": 2, "output": f"Unsupported action: {action}"}
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=120)
                 else:
@@ -1375,12 +1651,12 @@ class DeployOps:
             args.append(user_clean)
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=300)
                 else:
                     rc, out = self._run_manage(args, timeout=300)
-            return {"ok": rc == 0, "returncode": rc, "output": auth.sanitize_log_text(out)}
+            return {"ok": rc == 0, "returncode": rc, "output": out}
 
         if async_mode:
             return {"accepted": True, "job": self.start_job("deploy", f"Deploy 3X-UI ({db_clean})", actor, _exec)}
@@ -1410,7 +1686,7 @@ class DeployOps:
         label = clean_tag or "latest"
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=240)
                 else:
@@ -1426,7 +1702,7 @@ class DeployOps:
 
     def run_rollback(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["rollback"], on_line=emit, timeout=180)
                 else:
@@ -1478,7 +1754,7 @@ class DeployOps:
 
         def _do_restart() -> None:
             try:
-                chk = subprocess.run(
+                chk = self._run_simple(
                     ["systemctl", "is-active", "--quiet", "3xui-deploy-web"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -1487,7 +1763,7 @@ class DeployOps:
                     shell=False,
                 )
                 if chk.returncode == 0:
-                    subprocess.run(
+                    self._run_simple(
                         ["systemctl", "restart", "3xui-deploy-web"],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -1526,7 +1802,7 @@ class DeployOps:
         label = clean_target or "latest release"
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=180)
                 else:
@@ -1578,7 +1854,7 @@ class DeployOps:
         args = ["certs", "issue", clean_dom, clean_email or "-", clean_mode]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=240)
                 else:
@@ -1617,7 +1893,7 @@ class DeployOps:
         args = ["certs", "self-signed", clean_host, str(d_int), clean_mode]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=60)
                 else:
@@ -1647,7 +1923,7 @@ class DeployOps:
         label = clean_dom or "all"
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=240)
                 else:
@@ -1679,7 +1955,7 @@ class DeployOps:
         args = ["certs", "revoke", clean_dom, clean_reason]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=180)
                 else:
@@ -1711,7 +1987,7 @@ class DeployOps:
         args = ["certs", "apply", clean_dom, clean_target]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=90)
                 else:
@@ -1750,7 +2026,7 @@ class DeployOps:
         interfaces: list[str] = []
         if shutil.which("ip"):
             try:
-                proc = subprocess.run(
+                proc = self._run_simple(
                     ["ip", "-o", "addr", "show"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -1868,7 +2144,7 @@ class DeployOps:
         ]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=180)
                 else:
@@ -1888,7 +2164,7 @@ class DeployOps:
 
     def disable_proxy(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["proxy", "disable"], on_line=emit, timeout=150)
                 else:
@@ -1956,7 +2232,7 @@ class DeployOps:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
             outputs: list[str] = []
             final_rc = 0
-            with self._op_lock:
+            with self._op_locked():
                 for cmd_args in commands:
                     if emit:
                         rc, out = self._run_manage_streaming(cmd_args, on_line=emit, timeout=120)
@@ -1984,7 +2260,11 @@ class DeployOps:
         else:
             mode = str(payload.get("mode", "dedicated")).strip().lower()
             if mode not in ("dedicated", "same", "direct"):
-                mode = "dedicated"
+                return {
+                    "ok": False,
+                    "returncode": 2,
+                    "error": "Invalid subscription mode (use dedicated, same, or direct).",
+                }
             dom = str(payload.get("domain", "")).strip().lower()
             listen_ip = str(payload.get("listen_ip", "")).strip()
             ok_p, port = validate_port_value(payload.get("port", 2096))
@@ -2019,7 +2299,7 @@ class DeployOps:
             ]
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=150)
                 else:
@@ -2035,7 +2315,7 @@ class DeployOps:
 
     def reset_panel_2fa(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["settings", "reset-2fa"], on_line=emit, timeout=90)
                 else:
@@ -2063,7 +2343,7 @@ class DeployOps:
         stdin_payload = f"{clean_user}\n{password}\n"
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(
                         ["settings", "reset-credentials"],
@@ -2077,10 +2357,12 @@ class DeployOps:
                         timeout=90,
                         stdin_text=stdin_payload,
                     )
-            return {"ok": rc == 0, "returncode": rc, "output": auth.sanitize_log_text(out)}
+            return {"ok": rc == 0, "returncode": rc, "output": out}
 
-        if async_mode:
-            return {"accepted": True, "job": self.start_job("reset_panel_creds", f"Update 3X-UI panel credentials ({clean_user})", actor, _exec)}
+        # Always synchronous, even if async was requested: a queued job
+        # closure would hold the plaintext password for the whole queue
+        # wait (M3). The frontend handles a non-accepted sync result.
+        _ = async_mode
         t0 = time.monotonic()
         res = _exec()
         self.record_sync_job("reset_panel_creds", f"Update 3X-UI panel credentials ({clean_user})", actor, res, t0)
@@ -2106,7 +2388,7 @@ class DeployOps:
 
     def apply_bbr_tuning(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["bbr"], on_line=emit, timeout=60)
                 else:
@@ -2155,7 +2437,7 @@ class DeployOps:
             title = f"Firewall {clean_act} {p_int}/{clean_proto}"
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(args, on_line=emit, timeout=60)
                 else:
@@ -2198,10 +2480,11 @@ class DeployOps:
 
     def run_security_audit(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            if emit:
-                rc, out = self._run_manage_streaming(["audit"], on_line=emit, timeout=45)
-            else:
-                rc, out = self._run_manage(["audit"], timeout=45)
+            with self._op_locked():
+                if emit:
+                    rc, out = self._run_manage_streaming(["audit"], on_line=emit, timeout=45)
+                else:
+                    rc, out = self._run_manage(["audit"], timeout=45)
             items = []
             for line in out.splitlines():
                 m = re.match(r"^\s*\[(PASS|WARN|FAIL)\]\s*(.+)$", line)
@@ -2252,7 +2535,7 @@ class DeployOps:
 
     def create_backup(self, *, async_mode: bool = False, actor: str = "admin") -> dict[str, Any]:
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["backup"], on_line=emit, timeout=180)
                 else:
@@ -2281,7 +2564,7 @@ class DeployOps:
             return {"ok": False, "returncode": 4, "error": "Backup archive not found."}
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["restore", real_target], on_line=emit, timeout=240)
                 else:
@@ -2298,15 +2581,19 @@ class DeployOps:
     def prune_backups(self, keep: int) -> dict[str, Any]:
         if keep < 1 or keep > 100:
             return {"ok": False, "error": "Keep count must be between 1 and 100."}
-        backups = self.list_backups()
-        removed: list[str] = []
-        base_real = os.path.realpath(self.backup_dir)
-        for item in backups[keep:]:
-            target = os.path.realpath(os.path.join(self.backup_dir, item["name"]))
-            if os.path.dirname(target) == base_real and os.path.isfile(target) and not os.path.islink(target):
-                os.unlink(target)
-                removed.append(item["name"])
-        return {"ok": True, "removed": removed, "backups": self.list_backups()}
+        with self._op_locked():
+            backups = self.list_backups()
+            removed: list[str] = []
+            base_real = os.path.realpath(self.backup_dir)
+            for item in backups[keep:]:
+                candidate = os.path.join(self.backup_dir, item["name"])
+                if os.path.islink(candidate):
+                    continue
+                target = os.path.realpath(candidate)
+                if os.path.dirname(target) == base_real and os.path.isfile(target):
+                    os.unlink(target)
+                    removed.append(item["name"])
+            return {"ok": True, "removed": removed, "backups": self.list_backups()}
 
     def get_backup_cron(self) -> dict[str, Any]:
         rc, out = self._run_manage(["backup", "cron-status"], timeout=15)
@@ -2321,23 +2608,42 @@ class DeployOps:
 
     def update_backup_cron(self, enabled: bool, hour: int = 3, keep: int = 7) -> dict[str, Any]:
         if not enabled:
-            with self._op_lock:
+            with self._op_locked():
                 rc, out = self._run_manage(["backup", "cron-disable"], timeout=20)
             return {"ok": rc == 0, "returncode": rc, "output": out, "cron": self.get_backup_cron()}
         if hour < 0 or hour > 23:
             return {"ok": False, "returncode": 2, "error": "Cron hour must be between 0 and 23."}
         if keep < 1 or keep > 365:
             return {"ok": False, "returncode": 2, "error": "Retention count must be between 1 and 365."}
-        with self._op_lock:
+        with self._op_locked():
             rc, out = self._run_manage(["backup", "cron-set", str(hour), str(keep)], timeout=20)
         return {"ok": rc == 0, "returncode": rc, "output": out, "cron": self.get_backup_cron()}
 
     def update_webpanel_settings(self, idle_minutes: int) -> dict[str, Any]:
         if idle_minutes < 5 or idle_minutes > 1440:
             return {"ok": False, "returncode": 2, "error": "Idle timeout must be between 5 and 1440 minutes."}
-        with self._op_lock:
+        with self._op_locked():
             rc, out = self._run_manage(["webpanel", "update-settings", f"idle={idle_minutes}"], timeout=20)
         return {"ok": rc == 0, "returncode": rc, "idle_minutes": idle_minutes, "output": out}
+
+    @staticmethod
+    def _tail_file_lines(path: str, max_lines: int, max_bytes: int = 4 * 1024 * 1024) -> list[str]:
+        """Read only the tail of a log file by seeking from EOF (M8).
+
+        Never loads a whole (potentially multi-GB) log into memory.
+        """
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            remaining = fh.tell()
+            data = b""
+            while remaining > 0 and len(data) < max_bytes:
+                block = min(65536, remaining, max_bytes - len(data))
+                remaining -= block
+                fh.seek(remaining)
+                data = fh.read(block) + data
+                if data.count(b"\n") > max_lines:
+                    break
+        return data.decode("utf-8", "replace").splitlines()[-max_lines:]
 
     def get_logs(
         self, source: str, lines: int = 150, level: str = "ALL", query: str = ""
@@ -2367,19 +2673,19 @@ class DeployOps:
             if not os.path.isfile(path):
                 return {"ok": True, "source": source, "lines": [], "note": f"Log file does not exist yet: {path}"}
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    all_lines = fh.read().splitlines()
-                return {"ok": True, "source": source, "lines": _filter_lines(all_lines, use_bracket_level=(source != "backup"))}
+                tail = self._tail_file_lines(path, n)
+                return {"ok": True, "source": source, "lines": _filter_lines(tail, use_bracket_level=(source != "backup"))}
             except OSError as exc:
-                return {"ok": False, "source": source, "lines": [], "error": str(exc)}
+                return {"ok": False, "source": source, "lines": [], "error": auth.sanitize_log_text(str(exc))}
 
         if source in ("xui", "caddy", "postgres"):
             container = {"xui": "3xui_app", "caddy": "3xui_caddy", "postgres": "3xui_postgres"}[source]
             if not shutil.which("docker"):
                 return {"ok": False, "source": source, "lines": [], "error": "Docker binary unavailable."}
             try:
-                proc = subprocess.run(
+                proc = self._run_simple(
                     ["docker", "logs", f"--tail={n}", container],
+                    stderr_to_stdout=True,
                     check=False,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -2395,7 +2701,7 @@ class DeployOps:
                     "lines": _filter_lines(raw_lines, use_bracket_level=False),
                 }
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "source": source, "lines": [], "error": str(exc)}
+                return {"ok": False, "source": source, "lines": [], "error": auth.sanitize_log_text(str(exc))}
 
         return {
             "ok": False,
@@ -2441,7 +2747,11 @@ class DeployOps:
                 secondary_probe = probe.check_target_reachability(str(cfg.get("PROBE_FALLBACK_URL")))
 
             eval_res = probe.evaluate_effective_state(cfg, primary_probe, secondary_probe)
-            failures = 0 if primary_probe.get("reachable") else int(prev_state.get("consecutive_failures", 0)) + 1
+            try:
+                prev_failures = max(0, int(prev_state.get("consecutive_failures", 0)))
+            except (TypeError, ValueError):
+                prev_failures = 0
+            failures = 0 if primary_probe.get("reachable") else prev_failures + 1
 
             new_state = {
                 "active_state": eval_res["active_state"],
@@ -2461,7 +2771,7 @@ class DeployOps:
             changed = prev_active != new_state["active_state"]
             sync_out = ""
             if changed and sync_caddy_on_change and os.path.isfile(self.proxy_conf_path):
-                with self._op_lock:
+                with self._op_locked():
                     _, sync_out = self._run_manage(["proxy", "sync-caddy"], timeout=45)
             return {
                 "changed": changed,
@@ -2472,36 +2782,48 @@ class DeployOps:
             }
 
     def update_probe_config(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        current = probe.load_probe_conf(self.probe_conf_path)
-        merged = dict(current)
-        merged.update(payload or {})
-        ok, validated, err = probe.validate_probe_update(merged)
-        if not ok:
-            return False, {"error": err}
+        """Transactional probe-config update (H2).
 
+        Holds _probe_lock across save -> probe -> Caddy sync -> rollback
+        and only ever acquires _op_lock inside it (the single global lock
+        order), so it cannot deadlock against the background monitor and
+        a rollback cannot overwrite a concurrent newer config. Previous
+        conf *and* state are restored on sync failure.
+        """
         with self._probe_lock:
+            current = probe.load_probe_conf(self.probe_conf_path)
+            prev_state = probe.load_probe_state(self.probe_state_path)
+            merged = dict(current)
+            merged.update(payload or {})
+            ok, validated, err = probe.validate_probe_update(merged)
+            if not ok:
+                return False, {"error": err}
+
             probe.save_probe_conf(self.probe_conf_path, validated)
-
-        probe_res = self.check_and_update_probe_state(sync_caddy_on_change=False)
-        proxy_cfg = read_kv_conf(self.proxy_conf_path)
-        sync_ok = True
-        sync_out = ""
-        if proxy_cfg.get("PROXY_ENABLED") == "true":
-            with self._op_lock:
-                rc, sync_out = self._run_manage(["proxy", "sync-caddy"], timeout=60)
-                sync_ok = rc == 0
-                if not sync_ok:
-                    with self._probe_lock:
+            # RLock re-entry: still the same transaction.
+            probe_res = self.check_and_update_probe_state(sync_caddy_on_change=False)
+            proxy_cfg = read_kv_conf(self.proxy_conf_path)
+            sync_ok = True
+            sync_out = ""
+            if proxy_cfg.get("PROXY_ENABLED") == "true":
+                with self._op_locked():
+                    rc, sync_out = self._run_manage(["proxy", "sync-caddy"], timeout=60)
+                    sync_ok = rc == 0
+                    if not sync_ok:
                         probe.save_probe_conf(self.probe_conf_path, current)
-                    self._run_manage(["proxy", "sync-caddy"], timeout=60)
-                    return False, {"error": f"Caddy rejected updated configuration (rolled back): {sync_out}"}
-
-        return True, {
-            "config": validated,
-            "state": probe_res["state"],
-            "caddy_synced": sync_ok,
-            "output": sync_out,
-        }
+                        probe.save_probe_state(self.probe_state_path, prev_state)
+                        self._run_manage(["proxy", "sync-caddy"], timeout=60)
+                        return False, {
+                            "error": auth.sanitize_output_text(
+                                f"Caddy rejected updated configuration (rolled back): {sync_out}"
+                            )
+                        }
+            return True, {
+                "config": validated,
+                "state": probe_res["state"],
+                "caddy_synced": sync_ok,
+                "output": sync_out,
+            }
 
     def get_decoy_config(self) -> dict[str, Any]:
         cfg = probe.load_probe_conf(self.probe_conf_path)
@@ -2528,51 +2850,60 @@ class DeployOps:
         }
 
     def update_decoy_config(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        current = probe.load_probe_conf(self.probe_conf_path)
-        theme = str(payload.get("theme", current["DECOY_THEME"])).strip()
-        site_name = str(payload.get("site_name", current["DECOY_SITE_NAME"])).strip()
-        tagline = str(payload.get("tagline", current["DECOY_SITE_TAGLINE"])).strip()
-        email = str(payload.get("contact_email", current["DECOY_CONTACT_EMAIL"])).strip()
-        custom_html = payload.get("custom_html")
-
-        ok_d, err_d = probe.validate_decoy_fields(theme, site_name, tagline, email)
-        if not ok_d:
-            return False, {"error": err_d}
-
-        updated = dict(current)
-        updated["DECOY_THEME"] = theme
-        updated["DECOY_SITE_NAME"] = site_name
-        updated["DECOY_SITE_TAGLINE"] = tagline
-        updated["DECOY_CONTACT_EMAIL"] = email
-
+        """Validate everything before persisting anything (H2)."""
         with self._probe_lock:
-            probe.save_probe_conf(self.probe_conf_path, updated)
+            current = probe.load_probe_conf(self.probe_conf_path)
+            theme = str(payload.get("theme", current["DECOY_THEME"])).strip()
+            site_name = str(payload.get("site_name", current["DECOY_SITE_NAME"])).strip()
+            tagline = str(payload.get("tagline", current["DECOY_SITE_TAGLINE"])).strip()
+            email = str(payload.get("contact_email", current["DECOY_CONTACT_EMAIL"])).strip()
+            custom_html = payload.get("custom_html")
 
-        if isinstance(custom_html, str) and custom_html.strip():
-            if len(custom_html.encode("utf-8")) > 524288:
+            ok_d, err_d = probe.validate_decoy_fields(theme, site_name, tagline, email)
+            if not ok_d:
+                return False, {"error": err_d}
+            has_custom = isinstance(custom_html, str) and bool(custom_html.strip())
+            if has_custom and len(custom_html.encode("utf-8")) > 524288:
                 return False, {"error": "Custom HTML exceeds 512 KB limit."}
-            site_dir = os.path.join(self.install_dir, "caddy", "site")
-            os.makedirs(site_dir, mode=0o755, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".html", dir=site_dir)
-            try:
-                os.chmod(tmp_path, 0o644)
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(custom_html)
-                os.replace(tmp_path, os.path.join(site_dir, "index.html"))
-                os.chmod(os.path.join(site_dir, "index.html"), 0o644)
-            except Exception as exc:  # noqa: BLE001
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                return False, {"error": f"Failed to write custom decoy HTML: {exc}"}
-            return True, {"decoy": self.get_decoy_config(), "output": "Applied custom decoy index.html."}
+            if custom_html is not None and not isinstance(custom_html, str):
+                return False, {"error": "Custom HTML must be a string."}
 
-        with self._op_lock:
-            rc, out = self._run_manage(["proxy", "decoy-apply"], timeout=45)
-        if rc != 0:
-            return False, {"error": out or "Failed to regenerate decoy website."}
-        return True, {"decoy": self.get_decoy_config(), "output": out}
+            updated = dict(current)
+            updated["DECOY_THEME"] = theme
+            updated["DECOY_SITE_NAME"] = site_name
+            updated["DECOY_SITE_TAGLINE"] = tagline
+            updated["DECOY_CONTACT_EMAIL"] = email
+
+            if has_custom:
+                site_dir = os.path.join(self.install_dir, "caddy", "site")
+                os.makedirs(site_dir, mode=0o755, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".html", dir=site_dir)
+                try:
+                    os.chmod(tmp_path, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(custom_html)
+                    os.replace(tmp_path, os.path.join(site_dir, "index.html"))
+                    os.chmod(os.path.join(site_dir, "index.html"), 0o644)
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    return False, {
+                        "error": auth.sanitize_log_text(
+                            f"Failed to write custom decoy HTML: {exc}"
+                        )
+                    }
+                probe.save_probe_conf(self.probe_conf_path, updated)
+                return True, {"decoy": self.get_decoy_config(), "output": "Applied custom decoy index.html."}
+
+            probe.save_probe_conf(self.probe_conf_path, updated)
+            with self._op_locked():
+                rc, out = self._run_manage(["proxy", "decoy-apply"], timeout=45)
+            if rc != 0:
+                probe.save_probe_conf(self.probe_conf_path, current)
+                return False, {"error": out or "Failed to regenerate decoy website."}
+            return True, {"decoy": self.get_decoy_config(), "output": out}
 
     def run_geo_update(
         self, scope: str, *, async_mode: bool = False, actor: str = "admin"
@@ -2585,7 +2916,7 @@ class DeployOps:
             }
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
-            with self._op_lock:
+            with self._op_locked():
                 if emit:
                     rc, out = self._run_manage_streaming(["geo-update", scope], on_line=emit, timeout=180)
                 else:
