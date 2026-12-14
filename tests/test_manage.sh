@@ -838,10 +838,10 @@ test_versioning_and_self_update() {
     cat > "$mock_remote/manage.sh" <<'EOF'
 #!/usr/bin/env bash
 # 3X-UI Manager
-DEPLOY_VERSION="2.9.0"
+DEPLOY_VERSION="3.1.0"
 exit 0
 EOF
-    printf '__version__ = "2.9.0"\n' > "$mock_remote/webpanel/__init__.py"
+    printf '__version__ = "3.1.0"\n' > "$mock_remote/webpanel/__init__.py"
     printf 'AUTH=1\n' > "$mock_remote/webpanel/auth.py"
     printf 'PROBE=1\n' > "$mock_remote/webpanel/probe.py"
     printf 'OPS=1\n' > "$mock_remote/webpanel/ops.py"
@@ -855,11 +855,11 @@ EOF
     printf 'tampered\n' > "$mock_remote/tampered.sh"
     assert_fail "_verify_checksum_if_present rejects tampered manage.sh" _verify_checksum_if_present "$mock_remote/SHA256SUMS.txt" "manage.sh" "$mock_remote/tampered.sh" >/dev/null 2>&1
 
-    _deploy_latest_release_ref() { printf 'v2.9.0|2.9.0|release'; }
+    _deploy_latest_release_ref() { printf 'v3.1.0|3.1.0|release'; }
     _download_release_checksums() { cp "$mock_remote/SHA256SUMS.txt" "$2"; }
     _deploy_http_get() {
         local url="$1" dst="${2:-}"
-        local rel="${url#*v2.9.0/}"
+        local rel="${url#*v3.1.0/}"
         if [[ -n "$dst" ]]; then
             cp "$mock_remote/$rel" "$dst"
         else
@@ -877,11 +877,11 @@ EOF
     local upd_out
     upd_out=$(WEBPANEL_NO_SELF_RESTART=1 self_update)
     assert_contains "$upd_out" "UPDATED_FROM=${DEPLOY_VERSION}" "self_update reports previous version"
-    assert_contains "$upd_out" "UPDATED_TO=2.9.0" "self_update reports updated script version"
-    assert_contains "$upd_out" "UPDATED_REF=v2.9.0" "self_update reports applied ref"
+    assert_contains "$upd_out" "UPDATED_TO=3.1.0" "self_update reports updated script version"
+    assert_contains "$upd_out" "UPDATED_REF=v3.1.0" "self_update reports applied ref"
     assert_contains "$upd_out" "WEBPANEL_RESTART_REQUIRED=true" "self_update signals deferred WebPanel restart"
-    assert_eq "2.9.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "self_update installed new CLI binary"
-    assert_contains "$(< "$upd_dir/webpanel/__init__.py")" "2.9.0" "self_update synced WebPanel version"
+    assert_eq "3.1.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "self_update installed new CLI binary"
+    assert_contains "$(< "$upd_dir/webpanel/__init__.py")" "3.1.0" "self_update synced WebPanel version"
     assert_ok "self_update synced webpanel/manage.sh" test -x "$upd_dir/webpanel/manage.sh"
 
     INSTALL_DIR="$orig_install"
@@ -1097,7 +1097,7 @@ SH
     cat > "$upd_remote/manage.sh" <<'EOF'
 #!/usr/bin/env bash
 # 3X-UI Manager
-DEPLOY_VERSION="2.9.0"
+DEPLOY_VERSION="3.1.0"
 exit 0
 EOF
     (cd "$upd_remote" && if command -v sha256sum >/dev/null 2>&1; then sha256sum manage.sh; else shasum -a 256 manage.sh; fi) > "$upd_remote/SHA256SUMS.txt"
@@ -1111,7 +1111,7 @@ EOF
     }
     _download_release_checksums() { return 1; }
     AUTO_YES=true
-    assert_fail "self-update aborts when SHA256SUMS missing" self_update "v2.9.0" >/dev/null 2>&1
+    assert_fail "self-update aborts when SHA256SUMS missing" self_update "v3.1.0" >/dev/null 2>&1
     assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "missing-sums update left binary unchanged"
 
     _download_release_checksums() { cp "$upd_remote/SHA256SUMS.txt" "$2"; }
@@ -1131,7 +1131,7 @@ EOF
             *) return 1 ;;
         esac
     }
-    assert_fail "self-update fails when webpanel sync fails" self_update "v2.9.0" >/dev/null 2>&1
+    assert_fail "self-update fails when webpanel sync fails" self_update "v3.1.0" >/dev/null 2>&1
     assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "webpanel failure rolled back CLI binary"
     assert_eq "SERVER=old" "$(< "$upd_install/webpanel/server.py")" "webpanel failure kept old webpanel files"
 
