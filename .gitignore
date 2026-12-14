@@ -34,3 +34,7 @@ Thumbs.db
 
 # TODO
 TODO.md
+
+# Python bytecode
+__pycache__/
+*.pyc

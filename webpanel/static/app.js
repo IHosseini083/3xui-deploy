@@ -46,10 +46,19 @@
       operations: "backups",
     },
     activeJobId: "",
+    watchedJobId: "",
+    jobRunning: false,
     jobStream: null,
     jobPollTimer: null,
     jobCursor: 0,
     jobLines: [],
+    inFlightOps: new Set(),
+    confirmResolve: null,
+    confirmCleanup: null,
+    decoyCustomActive: false,
+    loadSeq: 0,
+    lastLoadedAt: null,
+    suppressHash: false,
   };
 
   function el(id) {
@@ -71,6 +80,7 @@
       "toast" +
       (kind === "ok" ? " toast-ok" : kind === "err" ? " toast-err" : "");
     item.textContent = msg;
+    if (kind === "err") item.setAttribute("role", "alert");
     container.appendChild(item);
     window.setTimeout(() => item.remove(), 4600);
   }
@@ -79,7 +89,48 @@
     const span = document.createElement("span");
     span.className = "pill pill-" + (tone || "neutral");
     span.textContent = text;
+    span.title = text;
     return span;
+  }
+
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function makeIcon(pathData) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", pathData);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  const ICON_PATHS = {
+    load: "M3.5 18.49l6-6.01 4 4L22 6.92l-1.41-1.41-7.09 7.97-4-4L2 16.99z",
+    memory: "M15 9H9v6h6V9zm-2 4h-2v-2h2v2zm8-2V9h-2V7a2 2 0 0 0-2-2h-2V3h-2v2h-2V3H9v2H7a2 2 0 0 0-2 2v2H3v2h2v2H3v2h2v2a2 2 0 0 0 2 2h2v2h2v-2h2v2h2v-2h2a2 2 0 0 0 2-2v-2h2v-2h-2v-2h2z",
+    disk: "M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z",
+    network: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z",
+    empty: "M20 6h-8l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2zm0 12H4V8h16v10z",
+  };
+
+  function makeEmptyState(title, hint) {
+    const box = document.createElement("div");
+    box.className = "empty-state";
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "empty-state-icon";
+    iconWrap.appendChild(makeIcon(ICON_PATHS.empty));
+    const t = document.createElement("div");
+    t.className = "empty-state-title";
+    t.textContent = title;
+    box.appendChild(iconWrap);
+    box.appendChild(t);
+    if (hint) {
+      const h = document.createElement("div");
+      h.className = "empty-state-hint";
+      h.textContent = hint;
+      box.appendChild(h);
+    }
+    return box;
   }
 
   function makeMeter(pct, tone) {
@@ -105,15 +156,67 @@
   function setBusy(button, busy, busyText) {
     if (!button) return;
     if (busy) {
-      button.dataset.prevText = button.textContent || "";
+      if (!button.dataset.prevText)
+        button.dataset.prevText = button.textContent || "";
       if (busyText) button.textContent = busyText;
       button.disabled = true;
+      button.setAttribute("aria-busy", "true");
     } else {
       button.disabled = false;
+      button.removeAttribute("aria-busy");
       if (button.dataset.prevText) {
         button.textContent = button.dataset.prevText;
         delete button.dataset.prevText;
       }
+    }
+  }
+
+  function submitButton(event, form) {
+    if (event && event.submitter) return event.submitter;
+    const f = form || (event && event.target);
+    return f ? f.querySelector('[type="submit"]') : null;
+  }
+
+  /* Dirty-form tracking (F-04): loaders must never overwrite edits. */
+  function markFormDirty(form) {
+    if (form) form.dataset.dirty = "1";
+  }
+  function markFormClean(formOrId) {
+    const form =
+      typeof formOrId === "string" ? el(formOrId) : formOrId;
+    if (form) delete form.dataset.dirty;
+  }
+  function isFormDirty(formOrId) {
+    const form =
+      typeof formOrId === "string" ? el(formOrId) : formOrId;
+    return !!(form && form.dataset.dirty === "1");
+  }
+  function anyDirtyForm() {
+    return !!document.querySelector('form[data-dirty="1"]');
+  }
+  /* Run fn (writing server values into a form) only if it is not dirty.
+     Returns true when applied. */
+  function applyToForm(formId, fn) {
+    if (isFormDirty(formId)) return false;
+    fn();
+    markFormClean(formId);
+    return true;
+  }
+
+  /* Global in-flight guard for direct (non-job) mutations (F-03/F-10).
+     Returns null when the same operation is already running. */
+  async function guardMutation(key, button, fn) {
+    if (state.inFlightOps.has(key)) {
+      showToast("That operation is already running.", "err");
+      return null;
+    }
+    state.inFlightOps.add(key);
+    if (button) setBusy(button, true, "Working...");
+    try {
+      return await fn();
+    } finally {
+      state.inFlightOps.delete(key);
+      if (button) setBusy(button, false);
     }
   }
 
@@ -124,6 +227,10 @@
         : optsOrTitle || {};
 
     return new Promise((resolve) => {
+      // Re-entrancy (F-23): a second call cancels the first.
+      if (state.confirmCleanup) state.confirmCleanup(false);
+      state.confirmResolve = resolve;
+      const previouslyFocused = document.activeElement;
       const modal = el("confirm-modal");
       const badge = el("confirm-tone-badge");
       const bulletsEl = el("confirm-bullets");
@@ -177,7 +284,7 @@
 
       acceptBtn.textContent = opts.confirmLabel || "Confirm";
       acceptBtn.className =
-        "btn " + (tone === "danger" ? "btn-danger-outline" : "btn-primary");
+        "btn " + (tone === "danger" ? "btn-danger" : "btn-primary");
       modal.classList.remove("hidden");
 
       const onInput = () => {
@@ -186,34 +293,75 @@
         }
       };
 
+      let settled = false;
       const cleanup = (val) => {
+        if (settled) return;
+        settled = true;
+        if (state.confirmResolve === resolve) {
+          state.confirmResolve = null;
+          state.confirmCleanup = null;
+        }
         modal.classList.add("hidden");
         acceptBtn.disabled = false;
         acceptBtn.removeEventListener("click", onYes);
         cancelBtn.removeEventListener("click", onNo);
         phraseInput.removeEventListener("input", onInput);
         modal.removeEventListener("click", onBackdrop);
-        document.removeEventListener("keydown", onKey);
+        document.removeEventListener("keydown", onKey, true);
+        if (
+          previouslyFocused &&
+          typeof previouslyFocused.focus === "function" &&
+          document.contains(previouslyFocused)
+        ) {
+          previouslyFocused.focus();
+        }
         resolve(val);
       };
+      state.confirmCleanup = cleanup;
       const onYes = () => cleanup(true);
       const onNo = () => cleanup(false);
       const onBackdrop = (e) => {
         if (e.target === modal) cleanup(false);
       };
       const onKey = (e) => {
-        if (e.key === "Escape") cleanup(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          cleanup(false);
+          return;
+        }
+        if (e.key !== "Tab") return;
+        // Focus trap (F-01): cycle within the modal only.
+        const focusables = Array.from(
+          modal.querySelectorAll(
+            'button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((n) => !n.closest(".hidden"));
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        } else if (!modal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
       };
 
       phraseInput.addEventListener("input", onInput);
       acceptBtn.addEventListener("click", onYes);
       cancelBtn.addEventListener("click", onNo);
       modal.addEventListener("click", onBackdrop);
-      document.addEventListener("keydown", onKey);
+      document.addEventListener("keydown", onKey, true);
+      // Autofocus: phrase input, else Cancel (safer default).
+      (reqPhrase ? phraseInput : cancelBtn).focus();
     });
   }
 
-  async function api(path, options) {
+  async function api(path, options, isRetry) {
     const opts = Object.assign(
       { method: "GET", credentials: "same-origin" },
       options || {},
@@ -223,12 +371,33 @@
       opts.body = JSON.stringify(opts.body);
       opts.headers["Content-Type"] = "application/json";
     }
-    if (opts.method !== "GET" && opts.method !== "HEAD" && state.csrfToken) {
+    const isMutation = opts.method !== "GET" && opts.method !== "HEAD";
+    if (isMutation && state.csrfToken) {
       opts.headers["X-CSRF-Token"] = state.csrfToken;
     }
-
+    // Timeout so a hung connection cannot spin forever (F-07).
+    let timer = null;
+    if (!opts.signal && typeof AbortController === "function") {
+      const controller = new AbortController();
+      opts.signal = controller.signal;
+      timer = window.setTimeout(() => controller.abort(), 30000);
+    }
     const cleanPath = path.replace(/^\/+/, "");
-    const resp = await fetch("./" + cleanPath, opts);
+    let resp;
+    try {
+      resp = await fetch("./" + cleanPath, opts);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const timeoutErr = new Error(
+          "Request timed out after 30s. Check the connection and retry.",
+        );
+        timeoutErr.status = 0;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) window.clearTimeout(timer);
+    }
     let data = {};
     try {
       data = await resp.json();
@@ -238,12 +407,35 @@
 
     if (resp.status === 401 && cleanPath !== "api/auth/login") {
       setLoggedOut();
-      throw new Error(data.error || "Session expired. Please sign in again.");
+      const err = new Error(
+        data.error || "Session expired. Please sign in again.",
+      );
+      err.status = 401;
+      throw err;
     }
     if (!resp.ok) {
-      throw new Error(
+      // Stale/empty CSRF token: refresh once and retry once (F-07).
+      if (
+        resp.status === 403 &&
+        isMutation &&
+        !isRetry &&
+        cleanPath !== "api/auth/login"
+      ) {
+        try {
+          const status = await api("api/auth/status", {}, true);
+          if (status && status.authenticated && status.csrf_token) {
+            state.csrfToken = status.csrf_token;
+            return api(path, options, true);
+          }
+        } catch (_refreshErr) {
+          // fall through to the original error
+        }
+      }
+      const err = new Error(
         data.error || data.output || "Request failed (" + resp.status + ")",
       );
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -268,7 +460,7 @@
       if (v && v !== "-" && v !== "disabled" && copySet.has(k)) {
         const cBtn = document.createElement("button");
         cBtn.type = "button";
-        cBtn.className = "chip-btn";
+        cBtn.className = "btn btn-ghost btn-sm";
         cBtn.textContent = "Copy";
         cBtn.addEventListener("click", () => copyText(v, k));
         wrap.appendChild(cBtn);
@@ -280,16 +472,27 @@
   }
 
   /* ── Theme Management ── */
-  function applyTheme(theme) {
+  function effectiveTheme() {
+    const set = document.documentElement.dataset.theme;
+    if (set === "light" || set === "dark") return set;
+    return window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+
+  function applyTheme(theme, persist) {
     const next = theme === "light" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch (_err) {
-      // ignore storage failure
+    if (persist) {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch (_err) {
+        // ignore storage failure
+      }
     }
-    const topBtn = el("theme-toggle");
-    if (topBtn) topBtn.textContent = next === "dark" ? "Light" : "Dark";
+    const label = el("theme-toggle-label");
+    if (label) label.textContent = next === "dark" ? "Light" : "Dark";
     const loginBtn = el("login-theme-toggle");
     if (loginBtn) loginBtn.textContent = next === "dark" ? "Light" : "Dark";
   }
@@ -301,12 +504,8 @@
     } catch (_err) {
       saved = "";
     }
-    if (!saved && window.matchMedia) {
-      saved = window.matchMedia("(prefers-color-scheme: light)").matches
-        ? "light"
-        : "dark";
-    }
-    applyTheme(saved || "dark");
+    // OS-derived choice is not persisted, so OS changes stay followed.
+    applyTheme(saved || effectiveTheme(), false);
   }
 
   /* ── Live Task Drawer & SSE / Polling Runner ── */
@@ -325,12 +524,16 @@
     }
   }
 
-  function openTaskDrawer() {
+  function openTaskDrawer(focusClose) {
     el("task-drawer").classList.remove("hidden");
+    el("activity-pill").setAttribute("aria-expanded", "true");
+    if (focusClose) el("task-close-btn").focus();
   }
 
-  function closeTaskDrawer() {
+  function closeTaskDrawer(returnFocus) {
     el("task-drawer").classList.add("hidden");
+    el("activity-pill").setAttribute("aria-expanded", "false");
+    if (returnFocus) el("activity-pill").focus();
   }
 
   function renderJobSnapshot(job, appendNewLines) {
@@ -382,10 +585,12 @@
     }
 
     const outEl = el("task-output");
+    const pinned =
+      outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 48;
     outEl.textContent = state.jobLines.length
       ? state.jobLines.join("\n")
       : "(waiting for output...)";
-    outEl.scrollTop = outEl.scrollHeight;
+    if (pinned) outEl.scrollTop = outEl.scrollHeight;
 
     const metaParts = [];
     if (job.actor) metaParts.push("Actor: " + job.actor);
@@ -395,13 +600,18 @@
 
     const actBtn = el("activity-pill");
     const actLbl = el("activity-label");
-    if (st === "queued" || st === "running") {
+    state.jobRunning = st === "queued" || st === "running";
+    if (state.jobRunning) {
       actBtn.classList.add("is-running");
-      actLbl.textContent = "Running " + pct + "%";
+      actLbl.textContent = "Running: " + (job.stage || st);
+      actBtn.title = (job.title || "Operation") + ": open console";
     } else {
       actBtn.classList.remove("is-running");
       actLbl.textContent = "Console";
+      actBtn.title = "Open Live Operation Console";
     }
+    pill.title = st;
+    el("task-title").title = job.title || "Operation";
   }
 
   function finishJob(job, onComplete) {
@@ -418,11 +628,13 @@
     if (typeof onComplete === "function") {
       onComplete(job);
     }
+    state.watchedJobId = "";
+    state.jobRunning = false;
     if (job.status === "succeeded" && job.meta && job.meta.restart_required) {
       showToast(
         "3xui-deploy updated to v" +
           (job.meta.updated_to || "latest") +
-          " — reloading WebPanel...",
+          ". Reloading WebPanel...",
         "ok",
       );
       window.setTimeout(() => {
@@ -430,12 +642,24 @@
       }, 3000);
       return;
     }
+    if (anyDirtyForm()) {
+      showToast(
+        "Unsaved form edits were preserved; other data was refreshed.",
+        "ok",
+      );
+    }
     loadActiveView();
   }
 
   function pollJobIncremental(jobId, onComplete) {
     stopJobWatchers();
+    let delay = 1300;
+    const startedAt = Date.now();
     const tick = async () => {
+      if (document.hidden) {
+        state.jobPollTimer = window.setTimeout(tick, delay);
+        return;
+      }
       try {
         const snap = await api(
           "api/jobs/" +
@@ -443,10 +667,19 @@
             "?since=" +
             encodeURIComponent(String(state.jobCursor)),
         );
-        if (snap.lines && snap.lines.length) {
-          state.jobLines = state.jobLines.concat(snap.lines);
+        delay = 1300;
+        // Dedupe by cursor: only append lines beyond what we have (F-05).
+        const nextIndex = Number(snap.next_index || 0);
+        if (Array.isArray(snap.lines) && snap.lines.length) {
+          const fresh =
+            nextIndex > state.jobCursor
+              ? snap.lines.slice(
+                  Math.max(0, snap.lines.length - (nextIndex - state.jobCursor)),
+                )
+              : [];
+          state.jobLines = state.jobLines.concat(fresh);
         }
-        state.jobCursor = Number(snap.next_index || state.jobLines.length);
+        if (nextIndex > state.jobCursor) state.jobCursor = nextIndex;
         renderJobSnapshot(
           Object.assign({}, snap, { lines: state.jobLines }),
           false,
@@ -458,26 +691,67 @@
           );
           return;
         }
-      } catch (_err) {
-        // Keep polling gracefully across brief Caddy restarts (e.g. certbot standalone)
+      } catch (err) {
+        if (err && (err.status === 401 || err.status === 404)) {
+          state.watchedJobId = "";
+          state.jobRunning = false;
+          if (typeof onComplete === "function") {
+            onComplete({ status: "failed", summary: err.message });
+          }
+          return; // never poll a dead session/job forever
+        }
+        if (Date.now() - startedAt > 15 * 60 * 1000) {
+          showToast(
+            "Lost connection to the running job. Reopen it from History.",
+            "err",
+          );
+          state.watchedJobId = "";
+          if (typeof onComplete === "function") {
+            onComplete({ status: "failed", summary: "Connection lost." });
+          }
+          return;
+        }
+        delay = Math.min(delay * 2, 10000); // exponential backoff, capped
       }
-      state.jobPollTimer = window.setTimeout(tick, 1300);
+      state.jobPollTimer = window.setTimeout(tick, delay);
     };
     state.jobPollTimer = window.setTimeout(tick, 900);
   }
 
-  function watchJob(initialJob, onComplete) {
+  function watchJob(initialJob, onComplete, opts) {
+    const inspect = !!(opts && opts.inspect);
+    const terminal =
+      initialJob.status === "succeeded" || initialJob.status === "failed";
+    if (
+      state.jobRunning &&
+      state.watchedJobId &&
+      initialJob.id !== state.watchedJobId
+    ) {
+      showToast(
+        "Another operation is still running; its console stays open so completion is not lost.",
+        "err",
+      );
+      openTaskDrawer(false);
+      return false;
+    }
     stopJobWatchers();
     state.jobLines = Array.isArray(initialJob.lines)
       ? initialJob.lines.slice()
       : [];
     state.jobCursor = Number(initialJob.next_index || state.jobLines.length);
+    state.watchedJobId = initialJob.id || "";
     renderJobSnapshot(initialJob, false);
-    openTaskDrawer();
+    openTaskDrawer(false);
 
-    if (initialJob.status === "succeeded" || initialJob.status === "failed") {
+    if (terminal) {
+      if (inspect) {
+        // Viewing history: render only, no toast/reload side effects.
+        state.watchedJobId = "";
+        state.jobRunning = false;
+        return true;
+      }
       finishJob(initialJob, onComplete);
-      return;
+      return true;
     }
 
     if (typeof window.EventSource === "function") {
@@ -490,6 +764,7 @@
         try {
           const payload = JSON.parse(ev.data || "{}");
           if (ev.type === "state") {
+            // Full snapshot replaces, never appends.
             state.jobLines = Array.isArray(payload.lines)
               ? payload.lines.slice()
               : [];
@@ -500,22 +775,41 @@
               Object.assign({}, payload, { lines: state.jobLines }),
               false,
             );
-          } else {
-            if (Array.isArray(payload.lines) && payload.lines.length) {
-              state.jobLines = state.jobLines.concat(payload.lines);
-            }
-            state.jobCursor = Number(
-              payload.next_index || state.jobLines.length,
-            );
-            const full = Object.assign({}, payload, { lines: state.jobLines });
-            renderJobSnapshot(full, false);
             if (
-              ev.type === "done" ||
               payload.status === "succeeded" ||
               payload.status === "failed"
             ) {
-              finishJob(full, onComplete);
+              finishJob(
+                Object.assign({}, payload, { lines: state.jobLines }),
+                onComplete,
+              );
             }
+            return;
+          }
+          // update/done: append only lines beyond the cursor (F-05).
+          // Server repeats the final chunk on "done"; dedupe by index.
+          const nextIndex = Number(payload.next_index || 0);
+          if (Array.isArray(payload.lines) && payload.lines.length) {
+            const fresh =
+              nextIndex > state.jobCursor
+                ? payload.lines.slice(
+                    Math.max(
+                      0,
+                      payload.lines.length - (nextIndex - state.jobCursor),
+                    ),
+                  )
+                : [];
+            state.jobLines = state.jobLines.concat(fresh);
+          }
+          if (nextIndex > state.jobCursor) state.jobCursor = nextIndex;
+          const full = Object.assign({}, payload, { lines: state.jobLines });
+          renderJobSnapshot(full, false);
+          if (
+            ev.type === "done" ||
+            payload.status === "succeeded" ||
+            payload.status === "failed"
+          ) {
+            finishJob(full, onComplete);
           }
         } catch (_err) {
           // ignore malformed chunk
@@ -527,53 +821,124 @@
       es.addEventListener("done", handleEvent);
       es.onerror = () => {
         es.close();
-        state.jobStream = null;
-        pollJobIncremental(initialJob.id, onComplete);
+        if (state.jobStream === es) state.jobStream = null;
+        if (state.watchedJobId === initialJob.id) {
+          pollJobIncremental(initialJob.id, onComplete);
+        }
       };
     } else {
       pollJobIncremental(initialJob.id, onComplete);
     }
+    return true;
   }
 
   async function runOperation(path, body, opts) {
     const cfg = opts || {};
+    const key = cfg.opKey || (cfg.method || "POST") + " " + path;
+    if (state.inFlightOps.has(key)) {
+      showToast("That operation is already running.", "err");
+      return null;
+    }
+    state.inFlightOps.add(key);
     const payload = Object.assign({}, body || {}, { async: true });
-    if (cfg.button) setBusy(cfg.button, true, cfg.busyText || "Starting...");
+    const form =
+      cfg.form || (cfg.button ? cfg.button.closest("form") : null);
+    const submitBtn = form ? form.querySelector('[type="submit"]') : null;
+    const buttons = [cfg.button, submitBtn].filter(
+      (b, i, arr) => b && arr.indexOf(b) === i,
+    );
+    buttons.forEach((b) => setBusy(b, true, cfg.busyText || "Running..."));
+    let released = false;
+    const release = (job) => {
+      if (released) return;
+      released = true;
+      state.inFlightOps.delete(key);
+      buttons.forEach((b) => setBusy(b, false));
+      if (form && job && job.status === "succeeded") markFormClean(form);
+    };
     try {
       const res = await api(path, {
         method: cfg.method || "POST",
         body: payload,
       });
       if (res && res.accepted && res.job) {
-        watchJob(res.job, cfg.onComplete);
+        // Stay disabled until the job COMPLETES, not on 202 (F-03).
+        const started = watchJob(res.job, (job) => {
+          release(job);
+          if (typeof cfg.onComplete === "function") cfg.onComplete(job);
+        });
+        if (!started) release(null);
         return res;
       }
+      release({ status: "succeeded" });
       if (cfg.onComplete) cfg.onComplete(res);
       showToast(cfg.successMsg || "Operation completed.", "ok");
       loadActiveView();
       return res;
     } catch (err) {
+      release(null);
       showToast(err.message, "err");
-      throw err;
-    } finally {
-      if (cfg.button) setBusy(cfg.button, false);
+      return null; // toast already shown; no unhandled rejection (F-10)
     }
   }
 
   /* ── Navigation & Sub-tabs ── */
-  function closeMobileSidebar() {
-    el("sidebar").classList.remove("open");
-    el("sidebar-overlay").classList.add("hidden");
+  function setSidebarOpen(open, returnFocus) {
+    el("sidebar").classList.toggle("open", open);
+    el("sidebar-overlay").classList.toggle("hidden", !open);
+    ["sidebar-open", "mobile-more-btn"].forEach((id) => {
+      const btn = el(id);
+      if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    if (open) {
+      const first = el("sidebar").querySelector(".nav-item.active, .nav-item");
+      if (first) first.focus();
+    } else if (returnFocus) {
+      el("sidebar-open").focus();
+    }
   }
 
-  function switchSubTab(groupName, targetName) {
-    state.activeTabs[groupName] = targetName;
+  function closeMobileSidebar() {
+    setSidebarOpen(false, false);
+  }
+
+  function writeHash() {
+    if (state.suppressHash) return;
+    const tab = state.activeTabs[state.currentView];
+    const hash =
+      "#/" + state.currentView + (tab ? "/" + tab : "");
+    if (window.location.hash !== hash) {
+      state.suppressHash = true;
+      window.location.hash = hash;
+      window.setTimeout(() => {
+        state.suppressHash = false;
+      }, 0);
+    }
+  }
+
+  function readHash() {
+    const parts = window.location.hash.replace(/^#\/?/, "").split("/");
+    return { view: parts[0] || "", tab: parts[1] || "" };
+  }
+
+  function switchSubTab(groupName, targetName, focusTab) {
     const strip = document.querySelector(
       '.tab-strip[data-tab-group="' + groupName + '"]',
     );
+    if (
+      strip &&
+      !strip.querySelector('[data-tab-target="' + targetName + '"]')
+    ) {
+      return;
+    }
+    state.activeTabs[groupName] = targetName;
     if (strip) {
       strip.querySelectorAll(".tab-btn").forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.tabTarget === targetName);
+        const selected = btn.dataset.tabTarget === targetName;
+        btn.classList.toggle("active", selected);
+        btn.setAttribute("aria-selected", selected ? "true" : "false");
+        btn.tabIndex = selected ? 0 : -1;
+        if (selected && focusTab) btn.focus();
       });
     }
     document
@@ -584,15 +949,59 @@
           panel.dataset.tabPanel !== groupName + ":" + targetName,
         );
       });
+    if (state.currentView === groupName) writeHash();
+  }
+
+  function initTabs() {
+    document.querySelectorAll(".tab-strip").forEach((strip) => {
+      const group = strip.dataset.tabGroup;
+      strip.setAttribute("aria-label", group + " sections");
+      const tabs = Array.from(strip.querySelectorAll(".tab-btn"));
+      tabs.forEach((btn) => {
+        const target = btn.dataset.tabTarget;
+        btn.id = "tab-" + group + "-" + target;
+        btn.setAttribute("aria-controls", "panel-" + group + "-" + target);
+        const panel = document.querySelector(
+          '[data-tab-panel="' + group + ":" + target + '"]',
+        );
+        if (panel) {
+          panel.id = "panel-" + group + "-" + target;
+          panel.setAttribute("role", "tabpanel");
+          panel.setAttribute("aria-labelledby", btn.id);
+        }
+      });
+      strip.addEventListener("keydown", (e) => {
+        const idx = tabs.indexOf(document.activeElement);
+        if (idx < 0) return;
+        let next = null;
+        if (e.key === "ArrowRight") next = tabs[(idx + 1) % tabs.length];
+        else if (e.key === "ArrowLeft")
+          next = tabs[(idx - 1 + tabs.length) % tabs.length];
+        else if (e.key === "Home") next = tabs[0];
+        else if (e.key === "End") next = tabs[tabs.length - 1];
+        if (next) {
+          e.preventDefault();
+          switchSubTab(group, next.dataset.tabTarget, true);
+        }
+      });
+      switchSubTab(group, state.activeTabs[group] || tabs[0].dataset.tabTarget);
+    });
   }
 
   function switchView(viewName) {
+    if (!VIEW_META[viewName]) viewName = "overview";
     state.currentView = viewName;
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
     document.querySelectorAll(".bottom-nav-btn[data-view]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
     document.querySelectorAll(".view-section").forEach((sec) => {
       sec.classList.toggle("hidden", sec.id !== "view-" + viewName);
@@ -600,12 +1009,16 @@
     const meta = VIEW_META[viewName] || ["Dashboard", ""];
     el("view-title").textContent = meta[0];
     el("view-subtitle").textContent = meta[1];
+    document.title = meta[0] + " · 3xui-deploy";
     closeMobileSidebar();
+    writeHash();
     loadActiveView();
   }
 
   function setLoggedOut() {
     stopJobWatchers();
+    state.watchedJobId = "";
+    state.jobRunning = false;
     state.authenticated = false;
     state.csrfToken = "";
     state.username = "";
@@ -618,7 +1031,17 @@
     state.username = authData.username || "admin";
     state.csrfToken = authData.csrf_token || "";
     el("sidebar-username").textContent = state.username;
+    const avatar = el("operator-avatar");
+    if (avatar && state.username) avatar.textContent = state.username.charAt(0);
     el("topbar-domain").textContent = state.domain || window.location.hostname;
+    el("profile-name").textContent = state.username;
+    const pAvatar = el("profile-avatar");
+    if (pAvatar && state.username) pAvatar.textContent = state.username.charAt(0);
+    el("profile-menu-domain").textContent =
+      state.domain || window.location.hostname;
+    el("profile-menu-version").textContent = state.version
+      ? "3xui-deploy v" + state.version
+      : "3xui-deploy";
     el("login-view").classList.add("hidden");
     el("app-shell").classList.remove("hidden");
     switchView(state.currentView || "overview");
@@ -665,13 +1088,32 @@
       " · Dir: " +
       (data.install_dir || "-");
 
+    const banner = el("attention-banner");
+    const alerts = [];
+    if (hs === "degraded" || hs === "attention")
+      alerts.push("Health status: " + hs.replace("_", " ") + ".");
+    if (summary.certs_expired)
+      alerts.push(summary.certs_expired + " certificate(s) expired.");
+    if (summary.certs_expiring)
+      alerts.push(summary.certs_expiring + " certificate(s) expiring soon.");
+    setAlerts(alerts, hs === "degraded" || summary.certs_expired ? "err" : "warn");
+    if (alerts.length) {
+      banner.textContent = alerts.join(" ");
+      banner.className =
+        "alert " + (hs === "degraded" || summary.certs_expired ? "alert-error" : "alert-warn");
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+
     const kpiBox = el("overview-kpis");
     clearNode(kpiBox);
     const kpiDefs = [
       {
-        label: "CPU & Load",
+        label: "Load Average",
+        icon: "load",
         value: m.load_avg || "unavailable",
-        sub: (m.cpu_cores || 1) + " CPU core(s) · " + (m.arch || "host"),
+        sub: (m.cpu_cores || 1) + " CPU core(s) · " + (m.arch || "host") + " · load, not CPU %",
         pct: Math.min(
           100,
           Math.round(((m.load_1m || 0) / (m.cpu_cores || 1)) * 100),
@@ -679,6 +1121,7 @@
       },
       {
         label: "Memory Usage",
+        icon: "memory",
         value: m.memory || "unavailable",
         sub:
           (m.mem_percent || 0) +
@@ -690,6 +1133,7 @@
       },
       {
         label: "Disk Usage (/)",
+        icon: "disk",
         value: m.disk_root || "unavailable",
         sub:
           "Backups: " +
@@ -699,6 +1143,7 @@
       },
       {
         label: "Network & TLS",
+        icon: "network",
         value: (m.tcp_cc || "unknown") + " / " + (m.qdisc || "unknown"),
         sub:
           (summary.certs_total || 0) +
@@ -714,16 +1159,23 @@
     kpiDefs.forEach((item) => {
       const card = document.createElement("div");
       card.className = "kpi-card";
+      const top = document.createElement("div");
+      top.className = "kpi-top";
       const l = document.createElement("div");
       l.className = "kpi-label";
       l.textContent = item.label;
+      const iconWrap = document.createElement("span");
+      iconWrap.className = "kpi-icon";
+      iconWrap.appendChild(makeIcon(ICON_PATHS[item.icon] || ICON_PATHS.load));
+      top.appendChild(l);
+      top.appendChild(iconWrap);
       const v = document.createElement("div");
       v.className = "kpi-value";
       v.textContent = item.value;
       const s = document.createElement("div");
       s.className = "kpi-sub";
       s.textContent = item.sub;
-      card.appendChild(l);
+      card.appendChild(top);
       card.appendChild(v);
       if (item.pct !== null) {
         const tone = item.pct >= 88 ? "err" : item.pct >= 72 ? "warn" : "ok";
@@ -739,10 +1191,12 @@
     const contBox = el("overview-containers");
     clearNode(contBox);
     if (containers.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No 3xui_* containers detected.";
-      contBox.appendChild(p);
+      contBox.appendChild(
+        makeEmptyState(
+          "No containers running",
+          "Deploy the stack from Deploy & Updates to see 3xui_* services here.",
+        ),
+      );
     } else {
       containers.forEach((c) => {
         const row = document.createElement("div");
@@ -773,18 +1227,18 @@
     renderKvList(
       el("overview-endpoints"),
       [
-        ["Management URL", data.proxy.webpanel_url || "-"],
-        ["Decoy Website", data.proxy.decoy_url || "-"],
-        ["Subscription URL", data.proxy.sub_url || "disabled"],
+        ["Management URL", (data.proxy || {}).webpanel_url || "-"],
+        ["Decoy Website", (data.proxy || {}).decoy_url || "-"],
+        ["Subscription URL", (data.proxy || {}).sub_url || "disabled"],
         [
           "Probe Protection",
-          data.probe.redirect_enabled
+          (data.probe || {}).redirect_enabled
             ? data.probe.active_state + " -> " + data.probe.target
             : "disabled (decoy active)",
         ],
         [
           "WebPanel Bind",
-          "127.0.0.1:" + data.webpanel.port + " (" + data.webpanel.path + ")",
+          "127.0.0.1:" + ((data.webpanel || {}).port || "-") + " (" + ((data.webpanel || {}).path || "-") + ")",
         ],
       ],
       ["Management URL", "Decoy Website", "Subscription URL"],
@@ -793,10 +1247,12 @@
     const certBox = el("overview-certs");
     clearNode(certBox);
     if (!data.certs || data.certs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No SSL certificates detected yet.";
-      certBox.appendChild(p);
+      certBox.appendChild(
+        makeEmptyState(
+          "No certificates yet",
+          "Issue a Let's Encrypt or self-signed certificate to secure the panel.",
+        ),
+      );
     } else {
       data.certs.forEach((cert) => {
         const row = document.createElement("div");
@@ -832,10 +1288,12 @@
     clearNode(recentBox);
     const jobs = jobsData.jobs || [];
     if (jobs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No operations recorded yet.";
-      recentBox.appendChild(p);
+      recentBox.appendChild(
+        makeEmptyState(
+          "No operations yet",
+          "Actions you run from this panel will appear here with their outcome.",
+        ),
+      );
     } else {
       jobs.forEach((j) => {
         const row = document.createElement("div");
@@ -866,8 +1324,12 @@
         btn.className = "btn btn-ghost btn-sm";
         btn.textContent = "Inspect";
         btn.addEventListener("click", async () => {
-          const full = await api("api/jobs/" + encodeURIComponent(j.id));
-          watchJob(full);
+          try {
+            const full = await api("api/jobs/" + encodeURIComponent(j.id));
+            watchJob(full, null, { inspect: true });
+          } catch (err) {
+            showToast(err.message, "err");
+          }
         });
         right.appendChild(btn);
         row.appendChild(right);
@@ -899,7 +1361,11 @@
       statusPills.appendChild(makePill("Sub: " + data.sub_domain, "neutral"));
     }
 
-    if (data.panel_domain && !el("cert-issue-domain").value) {
+    if (
+      data.panel_domain &&
+      !el("cert-issue-domain").value &&
+      !isFormDirty("cert-issue-form")
+    ) {
       el("cert-issue-domain").value = data.panel_domain;
     }
 
@@ -909,10 +1375,7 @@
     clearNode(listBox);
 
     if (certs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No certificates found in cert/ or Caddy ACME store yet.";
-      listBox.appendChild(p);
+      listBox.appendChild(makeEmptyState("No certificates found in cert/ or Caddy ACME store yet.", ""));
       return;
     }
 
@@ -952,7 +1415,11 @@
       top.appendChild(badges);
       card.appendChild(top);
 
-      if (c.days_remaining !== null && c.days_remaining !== undefined) {
+      if (
+        c.days_remaining !== null &&
+        c.days_remaining !== undefined &&
+        c.days_remaining <= 90
+      ) {
         const pct = Math.max(
           0,
           Math.min(100, Math.round((c.days_remaining / 90) * 100)),
@@ -1004,7 +1471,18 @@
         applyBtn.type = "button";
         applyBtn.className = "btn btn-ghost btn-sm";
         applyBtn.textContent = "Apply to Caddy";
-        applyBtn.addEventListener("click", () => {
+        applyBtn.addEventListener("click", async () => {
+          const ok = await askConfirm({
+            title: "Apply Certificate to Caddy",
+            message:
+              "Point Caddy at the certificate for " + c.domain + "?",
+            bullets: [
+              "Caddy reloads and serves this certificate for matching domains.",
+              "If the certificate does not match, HTTPS for that domain can break.",
+            ],
+            confirmLabel: "Apply to Caddy",
+          });
+          if (!ok) return;
           runOperation(
             "api/certs/apply",
             { domain: c.domain, target: "caddy" },
@@ -1017,7 +1495,20 @@
         applyPanelBtn.type = "button";
         applyPanelBtn.className = "btn btn-ghost btn-sm";
         applyPanelBtn.textContent = "Apply to 3X-UI Panel";
-        applyPanelBtn.addEventListener("click", () => {
+        applyPanelBtn.addEventListener("click", async () => {
+          const ok = await askConfirm({
+            title: "Apply Certificate to 3X-UI Panel",
+            message:
+              "Point the 3X-UI panel directly at the certificate for " +
+              c.domain +
+              "?",
+            bullets: [
+              "3X-UI restarts and serves HTTPS with this certificate.",
+              "Only do this when Caddy is not fronting the panel.",
+            ],
+            confirmLabel: "Apply to Panel",
+          });
+          if (!ok) return;
           runOperation(
             "api/certs/apply",
             { domain: c.domain, target: "panel" },
@@ -1091,15 +1582,17 @@
       : "Disabled";
     pxBadge.className = "pill " + (px.enabled ? "pill-ok" : "pill-neutral");
 
-    el("px-domain").value = px.domain || "";
-    el("px-port").value = px.port || "443";
-    el("px-email").value = px.email || "";
-    el("px-sub-mode").value = px.sub_mode || "none";
-    el("px-sub-domain").value = px.sub_domain || sub.domain || "";
-    el("px-sub-port").value = px.sub_port || sub.port || "2096";
-    el("px-sub-path").value = px.sub_path || sub.path || "/sub/";
-    el("px-sub-json-path").value =
-      px.sub_json_path || sub.json_path || "/json/";
+    applyToForm("proxy-config-form", () => {
+      el("px-domain").value = px.domain || "";
+      el("px-port").value = px.port || "443";
+      el("px-email").value = px.email || "";
+      el("px-sub-mode").value = px.sub_mode || "none";
+      el("px-sub-domain").value = px.sub_domain || sub.domain || "";
+      el("px-sub-port").value = px.sub_port || sub.port || "2096";
+      el("px-sub-path").value = px.sub_path || sub.path || "/sub/";
+      el("px-sub-json-path").value =
+        px.sub_json_path || sub.json_path || "/json/";
+    });
     updateProxySubFieldsVisibility();
 
     renderKvList(
@@ -1125,29 +1618,35 @@
       ["Subscription URI", "Sub JSON URI"],
     );
 
-    el("ps-port").value = panel.port || "2053";
-    el("ps-session-age").value = panel.session_max_age || "60";
-    el("ps-listen-ip").value = panel.listen_ip || "";
-    el("ps-webpath").value = panel.path || "/";
-    el("ps-webdomain").value = panel.web_domain || "";
-    el("pc-user").value = panel.user || "admin";
+    applyToForm("panel-settings-form", () => {
+      el("ps-port").value = panel.port || "2053";
+      el("ps-session-age").value = panel.session_max_age || "60";
+      el("ps-listen-ip").value = panel.listen_ip || "";
+      el("ps-webpath").value = panel.path || "/";
+      el("ps-webdomain").value = panel.web_domain || "";
+    });
+    applyToForm("panel-creds-form", () => {
+      el("pc-user").value = panel.user || "admin";
+    });
 
     const subPill = el("sub-status-pill");
     subPill.textContent = sub.enable ? "Enabled" : "Disabled";
     subPill.className = "pill " + (sub.enable ? "pill-ok" : "pill-neutral");
-    el("sub-enable").checked = !!sub.enable;
-    el("sub-mode").value = px.enabled
-      ? px.sub_mode === "same"
-        ? "same"
-        : "dedicated"
-      : "direct";
-    el("sub-domain").value = sub.domain || "";
-    el("sub-listen").value = sub.listen_ip || "";
-    el("sub-port").value = sub.port || "2096";
-    el("sub-path").value = sub.path || "/sub/";
-    el("sub-json-path").value = sub.json_path || "/json/";
-    el("sub-json-enable").checked = !!sub.json_enable;
-    el("sub-encrypt").checked = !!sub.encrypt;
+    applyToForm("sub-settings-form", () => {
+      el("sub-enable").checked = !!sub.enable;
+      el("sub-mode").value = px.enabled
+        ? px.sub_mode === "same"
+          ? "same"
+          : "dedicated"
+        : "direct";
+      el("sub-domain").value = sub.domain || "";
+      el("sub-listen").value = sub.listen_ip || "";
+      el("sub-port").value = sub.port || "2096";
+      el("sub-path").value = sub.path || "/sub/";
+      el("sub-json-path").value = sub.json_path || "/json/";
+      el("sub-json-enable").checked = !!sub.json_enable;
+      el("sub-encrypt").checked = !!sub.encrypt;
+    });
 
     if (px.domain && !el("dns-check-domain").value) {
       el("dns-check-domain").value = px.domain;
@@ -1175,74 +1674,96 @@
 
   /* ── View 4: Decoy & Probe ── */
   async function loadProbeAndDecoy() {
-    const [bundle, decoy] = await Promise.all([
+    const [probeRes, decoyRes] = await Promise.allSettled([
       api("api/probe"),
       api("api/decoy"),
     ]);
-    const cfg = bundle.config || {};
-    const st = bundle.state || {};
-
-    el("probe-enabled").checked = !!cfg.PROBE_REDIRECT_ENABLED;
-    el("probe-target").value =
-      cfg.PROBE_REDIRECT_TARGET || "https://www.cloudflare.com";
-    el("probe-status").value = cfg.PROBE_REDIRECT_STATUS || "302";
-    el("probe-interval").value = cfg.PROBE_CHECK_INTERVAL || 60;
-    el("probe-fallback-mode").value = cfg.PROBE_FALLBACK_MODE || "decoy";
-    el("probe-fallback-url").value = cfg.PROBE_FALLBACK_URL || "";
-
-    el("rule-scanners").checked = !!cfg.PROBE_DETECT_SCANNERS;
-    el("rule-cli").checked = !!cfg.PROBE_DETECT_CLI;
-    el("rule-empty-ua").checked = !!cfg.PROBE_DETECT_EMPTY_UA;
-    el("rule-methods").checked = !!cfg.PROBE_DETECT_BAD_METHODS;
-    el("rule-paths").checked = !!cfg.PROBE_DETECT_PATHS;
-    el("rule-crawlers").checked = !!cfg.PROBE_DETECT_CRAWLERS;
-
-    el("probe-custom-ua").value = cfg.PROBE_CUSTOM_UA || "";
-    el("probe-custom-paths").value = cfg.PROBE_CUSTOM_PATHS || "";
-    el("probe-block-cidrs").value = cfg.PROBE_BLOCK_CIDRS || "";
-    el("probe-allow-cidrs").value = cfg.PROBE_ALLOW_CIDRS || "";
-
-    const badge = el("probe-state-badge");
-    const active = st.active_state || "primary";
-    badge.textContent = active;
-    badge.className =
-      "pill " +
-      (active === "primary"
-        ? "pill-ok"
-        : active === "disabled"
-          ? "pill-neutral"
-          : "pill-warn");
-
-    const banner = el("probe-health-banner");
-    if (cfg.PROBE_REDIRECT_ENABLED && st.reason) {
-      banner.textContent =
-        "Active state: " +
-        active +
-        " · " +
-        st.reason +
-        (st.last_checked ? " (checked " + st.last_checked + ")" : "");
-      banner.className = "alert " + (st.primary_ok ? "alert-ok" : "alert-info");
-      banner.classList.remove("hidden");
-    } else {
-      banner.classList.add("hidden");
+    if (probeRes.status === "rejected" && decoyRes.status === "rejected") {
+      throw probeRes.reason;
     }
-
-    const protBox = el("probe-protected-paths");
-    clearNode(protBox);
-    (bundle.protected_paths || []).forEach((path) => {
-      protBox.appendChild(makePill(path, "ok"));
-    });
-
-    el("decoy-theme").value = decoy.theme || "cloud";
-    el("decoy-name").value = decoy.site_name || "";
-    el("decoy-tagline").value = decoy.tagline || "";
-    el("decoy-email").value = decoy.contact_email || "";
-    const customPill = el("decoy-custom-pill");
-    customPill.textContent = decoy.custom_html_active
-      ? "Custom HTML"
-      : "Multi-Page Static";
-    customPill.className =
-      "pill " + (decoy.custom_html_active ? "pill-warn" : "pill-ok");
+    if (probeRes.status === "fulfilled") {
+      const bundle = probeRes.value || {};
+      const cfg = bundle.config || {};
+      const st = bundle.state || {};
+      applyToForm("probe-form", () => {
+        el("probe-enabled").checked = !!cfg.PROBE_REDIRECT_ENABLED;
+        el("probe-target").value =
+          cfg.PROBE_REDIRECT_TARGET || "https://www.cloudflare.com";
+        el("probe-status").value = cfg.PROBE_REDIRECT_STATUS || "302";
+        el("probe-interval").value = cfg.PROBE_CHECK_INTERVAL || 60;
+        el("probe-fallback-mode").value = cfg.PROBE_FALLBACK_MODE || "decoy";
+        el("probe-fallback-url").value = cfg.PROBE_FALLBACK_URL || "";
+        el("rule-scanners").checked = !!cfg.PROBE_DETECT_SCANNERS;
+        el("rule-cli").checked = !!cfg.PROBE_DETECT_CLI;
+        el("rule-empty-ua").checked = !!cfg.PROBE_DETECT_EMPTY_UA;
+        el("rule-methods").checked = !!cfg.PROBE_DETECT_BAD_METHODS;
+        el("rule-paths").checked = !!cfg.PROBE_DETECT_PATHS;
+        el("rule-crawlers").checked = !!cfg.PROBE_DETECT_CRAWLERS;
+        el("probe-custom-ua").value = cfg.PROBE_CUSTOM_UA || "";
+        el("probe-custom-paths").value = cfg.PROBE_CUSTOM_PATHS || "";
+        el("probe-block-cidrs").value = cfg.PROBE_BLOCK_CIDRS || "";
+        el("probe-allow-cidrs").value = cfg.PROBE_ALLOW_CIDRS || "";
+      });
+      const badge = el("probe-state-badge");
+      const active = st.active_state || "primary";
+      badge.textContent = active;
+      badge.title = active;
+      badge.className =
+        "pill " +
+        (active === "primary"
+          ? "pill-ok"
+          : active === "disabled"
+            ? "pill-neutral"
+            : "pill-warn");
+      const banner = el("probe-health-banner");
+      if (cfg.PROBE_REDIRECT_ENABLED && st.reason) {
+        banner.textContent =
+          "Active state: " +
+          active +
+          " · " +
+          st.reason +
+          (st.last_checked ? " (checked " + st.last_checked + ")" : "");
+        banner.className =
+          "alert " + (st.primary_ok ? "alert-ok" : "alert-warn");
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+      const protBox = el("probe-protected-paths");
+      clearNode(protBox);
+      (bundle.protected_paths || []).forEach((path) => {
+        protBox.appendChild(makePill(path, "ok"));
+      });
+    } else {
+      showToast("Probe settings failed to load: " + probeRes.reason.message, "err");
+    }
+    if (decoyRes.status === "fulfilled") {
+      const decoy = decoyRes.value || {};
+      state.decoyCustomActive = !!decoy.custom_html_active;
+      applyToForm("decoy-form", () => {
+        el("decoy-theme").value = decoy.theme || "cloud";
+        el("decoy-name").value = decoy.site_name || "";
+        el("decoy-tagline").value = decoy.tagline || "";
+        el("decoy-email").value = decoy.contact_email || "";
+        // Populate existing custom HTML when the API returns it (F-04b);
+        // otherwise leave the box blank and guard on submit.
+        const existing =
+          decoy.custom_html || decoy.custom_html_content || "";
+        if (existing) el("decoy-custom-html").value = existing;
+      });
+      const customPill = el("decoy-custom-pill");
+      customPill.textContent = decoy.custom_html_active
+        ? "Custom HTML"
+        : "Multi-Page Static";
+      customPill.title = customPill.textContent;
+      customPill.className =
+        "pill " + (decoy.custom_html_active ? "pill-warn" : "pill-ok");
+      el("decoy-custom-note").textContent = decoy.custom_html_active
+        ? "Custom HTML is currently active. Applying with a blank box will ask before replacing it with the template."
+        : "";
+    } else {
+      showToast("Decoy settings failed to load: " + decoyRes.reason.message, "err");
+    }
   }
 
   /* ── View 5: Inbounds & Audit ── */
@@ -1273,19 +1794,19 @@
         "#" +
         r.id +
         " · " +
-        r.protocol.toUpperCase() +
+        String(r.protocol || "unknown").toUpperCase() +
         (r.remark ? " (" + r.remark + ")" : "");
       const badges = document.createElement("div");
       badges.className = "btn-row";
       badges.appendChild(
         makePill(r.enabled ? "ON" : "OFF", r.enabled ? "ok" : "neutral"),
       );
-      const liveTone = r.live.includes("LISTEN")
+      const liveTone = String(r.live || "").includes("LISTEN")
         ? "ok"
         : r.live === "DOWN"
           ? "err"
           : "warn";
-      badges.appendChild(makePill(r.live, liveTone));
+      badges.appendChild(makePill(r.live || "unknown", liveTone));
       top.appendChild(title);
       top.appendChild(badges);
 
@@ -1293,15 +1814,15 @@
       meta.className = "inbound-meta";
       meta.textContent =
         "Bind: " +
-        r.listen +
+        (r.listen || "-") +
         ":" +
-        r.port +
+        (r.port || "-") +
         " · Transport: " +
-        r.net_sec +
+        (r.net_sec || "-") +
         " · FW: " +
-        r.fw_proto +
+        (r.fw_proto || "-") +
         " · Route: " +
-        r.route;
+        (r.route || "-");
       card.appendChild(top);
       card.appendChild(meta);
       box.appendChild(card);
@@ -1315,17 +1836,24 @@
       const res = await api("api/audit", { method: "POST", body: {} });
       const countsBox = el("audit-counts");
       clearNode(countsBox);
-      countsBox.appendChild(makePill("PASS: " + res.counts.pass, "ok"));
-      countsBox.appendChild(makePill("WARN: " + res.counts.warn, "warn"));
+      const counts = res.counts || {};
+      countsBox.appendChild(makePill("PASS: " + (counts.pass || 0), "ok"));
+      countsBox.appendChild(makePill("WARN: " + (counts.warn || 0), "warn"));
       countsBox.appendChild(
         makePill(
-          "FAIL: " + res.counts.fail,
-          res.counts.fail > 0 ? "err" : "neutral",
+          "FAIL: " + (counts.fail || 0),
+          counts.fail > 0 ? "err" : "neutral",
         ),
       );
 
       const listBox = el("audit-items");
       clearNode(listBox);
+      if (!(res.items || []).length) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.textContent = "Audit returned no items.";
+        listBox.appendChild(p);
+      }
       (res.items || []).forEach((it) => {
         const row = document.createElement("div");
         row.className = "list-item";
@@ -1344,10 +1872,19 @@
 
   /* ── View 6: Deploy & Updates ── */
   async function loadCompatAndDeploy() {
-    const [ov, data] = await Promise.all([
+    const [ovRes, dataRes] = await Promise.allSettled([
       api("api/overview"),
       api("api/compat"),
     ]);
+    if (ovRes.status === "rejected" && dataRes.status === "rejected") {
+      throw ovRes.reason;
+    }
+    const ov = ovRes.status === "fulfilled" ? ovRes.value : {};
+    const data = dataRes.status === "fulfilled" ? dataRes.value : {};
+    if (dataRes.status === "rejected") {
+      el("compat-output").textContent =
+        "Compatibility check failed: " + dataRes.reason.message;
+    }
     const dp = el("deploy-state-pill");
     dp.textContent = ov.deployed
       ? "Deployed (" + ov.xui_tag + ")"
@@ -1377,28 +1914,51 @@
   }
 
   /* ── View 7: Backups, Logs & History ── */
+  function logsPath() {
+    return (
+      "api/logs?source=" +
+      encodeURIComponent(el("log-source").value) +
+      "&level=" +
+      encodeURIComponent(el("log-level").value) +
+      "&query=" +
+      encodeURIComponent(el("log-query").value.trim()) +
+      "&lines=200"
+    );
+  }
+
+  async function loadLogsOnly() {
+    const lData = await api(logsPath());
+    el("logs-output").textContent =
+      lData.lines && lData.lines.length
+        ? lData.lines.join("\n")
+        : lData.note || lData.error || "(empty)";
+  }
+
   async function loadOperations() {
-    const [bData, lData, jData] = await Promise.all([
+    const [bRes, lRes, jRes] = await Promise.allSettled([
       api("api/backups"),
-      api(
-        "api/logs?source=" +
-          encodeURIComponent(el("log-source").value) +
-          "&level=" +
-          encodeURIComponent(el("log-level").value) +
-          "&query=" +
-          encodeURIComponent(el("log-query").value.trim()) +
-          "&lines=200",
-      ),
+      api(logsPath()),
       api("api/jobs?limit=50"),
     ]);
+    if (
+      bRes.status === "rejected" &&
+      lRes.status === "rejected" &&
+      jRes.status === "rejected"
+    ) {
+      throw bRes.reason;
+    }
+    const bData = bRes.status === "fulfilled" ? bRes.value : { backups: [] };
+    const lData = lRes.status === "fulfilled" ? lRes.value : {};
+    const jData = jRes.status === "fulfilled" ? jRes.value : { jobs: [] };
+    if (bRes.status === "rejected")
+      showToast("Backups failed to load: " + bRes.reason.message, "err");
+    if (jRes.status === "rejected")
+      showToast("History failed to load: " + jRes.reason.message, "err");
 
     const box = el("backups-list");
     clearNode(box);
     if (!bData.backups || bData.backups.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No backup archives found.";
-      box.appendChild(p);
+      box.appendChild(makeEmptyState("No backup archives found.", ""));
     } else {
       bData.backups.forEach((b) => {
         const row = document.createElement("div");
@@ -1450,23 +2010,24 @@
       ? "Daily @ " + String(cron.hour || 0).padStart(2, "0") + ":00 UTC"
       : "Disabled";
     cPill.className = "pill " + (cron.enabled ? "pill-ok" : "pill-neutral");
-    el("cron-enabled").checked = !!cron.enabled;
-    el("cron-hour").value = cron.hour !== undefined ? cron.hour : 3;
-    el("cron-keep").value = cron.keep !== undefined ? cron.keep : 7;
+    applyToForm("backup-cron-form", () => {
+      el("cron-enabled").checked = !!cron.enabled;
+      el("cron-hour").value = cron.hour !== undefined ? cron.hour : 3;
+      el("cron-keep").value = cron.keep !== undefined ? cron.keep : 7;
+    });
 
     el("logs-output").textContent =
-      lData.lines && lData.lines.length
-        ? lData.lines.join("\n")
-        : lData.note || lData.error || "(empty)";
+      lRes.status === "rejected"
+        ? "Logs failed to load: " + lRes.reason.message
+        : lData.lines && lData.lines.length
+          ? lData.lines.join("\n")
+          : lData.note || lData.error || "(empty)";
 
     const histBox = el("history-list");
     clearNode(histBox);
     const jobs = jData.jobs || [];
     if (jobs.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No recorded operations yet.";
-      histBox.appendChild(p);
+      histBox.appendChild(makeEmptyState("No recorded operations yet.", ""));
     } else {
       jobs.forEach((j) => {
         const row = document.createElement("div");
@@ -1503,8 +2064,12 @@
         btn.className = "btn btn-ghost btn-sm";
         btn.textContent = "Output";
         btn.addEventListener("click", async () => {
-          const full = await api("api/jobs/" + encodeURIComponent(j.id));
-          watchJob(full);
+          try {
+            const full = await api("api/jobs/" + encodeURIComponent(j.id));
+            watchJob(full, null, { inspect: true });
+          } catch (err) {
+            showToast(err.message, "err");
+          }
         });
         right.appendChild(btn);
         row.appendChild(right);
@@ -1515,41 +2080,64 @@
 
   /* ── View 8: Settings & Access ── */
   async function loadSettingsAndSessions() {
-    const [ov, sessData] = await Promise.all([
+    const [ovRes, sessRes] = await Promise.allSettled([
       api("api/overview"),
       api("api/auth/sessions"),
     ]);
-    el("wp-idle-input").value = ov.webpanel.idle_minutes || "30";
+    if (ovRes.status === "rejected" && sessRes.status === "rejected") {
+      throw ovRes.reason;
+    }
+    const ov = ovRes.status === "fulfilled" ? ovRes.value : {};
+    const sessData = sessRes.status === "fulfilled" ? sessRes.value : {};
+    const wp = ov.webpanel || {};
+    const proxy = ov.proxy || {};
+    applyToForm("webpanel-settings-form", () => {
+      el("wp-idle-input").value = wp.idle_minutes || "30";
+    });
     const vInfo = ov.version || {};
     renderKvList(el("settings-summary"), [
       ["3xui-deploy Version", "v" + (vInfo.deploy || state.version || "--")],
       ["WebPanel Version", "v" + (vInfo.webpanel || state.version || "--")],
-      ["Exclusive Path", ov.webpanel.path],
-      ["Allowed Domain", ov.proxy.domain || state.domain],
-      ["Loopback Bind", "127.0.0.1:" + ov.webpanel.port],
-      ["Idle Timeout", ov.webpanel.idle_minutes + " minutes"],
+      ["Exclusive Path", wp.path || "-"],
+      ["Allowed Domain", proxy.domain || state.domain || "-"],
+      ["Loopback Bind", "127.0.0.1:" + (wp.port || "-")],
+      ["Idle Timeout", (wp.idle_minutes || "-") + " minutes"],
     ]);
 
     const box = el("sessions-list");
     clearNode(box);
-    (sessData.sessions || []).forEach((s) => {
+    if (sessRes.status === "rejected") {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "Sessions failed to load: " + sessRes.reason.message;
+      box.appendChild(p);
+      return;
+    }
+    if (!(sessData.sessions || []).length) {
+      box.appendChild(makeEmptyState("No active sessions.", ""));
+    }
+    (sessData.sessions || []).forEach((sess) => {
       const row = document.createElement("div");
       row.className = "list-item";
       const left = document.createElement("div");
       left.className = "list-item-main";
       const title = document.createElement("strong");
-      title.textContent = s.username + " (" + s.ip + ")";
+      title.textContent =
+        (sess.username || "admin") + " (" + (sess.ip || "-") + ")";
       const sub = document.createElement("div");
       sub.className = "list-item-meta";
       sub.textContent =
-        "Last seen: " + s.last_seen + " · " + (s.user_agent || "unknown agent");
+        "Last seen: " +
+        (sess.last_seen || "-") +
+        " · " +
+        (sess.user_agent || "unknown agent");
       left.appendChild(title);
       left.appendChild(sub);
       row.appendChild(left);
       row.appendChild(
         makePill(
-          s.current ? "Current" : "Active",
-          s.current ? "ok" : "neutral",
+          sess.current ? "Current" : "Active",
+          sess.current ? "ok" : "neutral",
         ),
       );
       box.appendChild(row);
@@ -1558,8 +2146,17 @@
 
   async function loadActiveView() {
     if (!state.authenticated) return;
+    const seq = ++state.loadSeq;
+    const view = state.currentView;
+    const section = el("view-" + view);
+    const refreshBtn = el("refresh-view-btn");
+    if (section) {
+      section.setAttribute("aria-busy", "true");
+      section.classList.add("is-loading");
+    }
+    if (refreshBtn) refreshBtn.disabled = true;
     try {
-      switch (state.currentView) {
+      switch (view) {
         case "overview":
           await loadOverview();
           break;
@@ -1585,8 +2182,36 @@
           await loadSettingsAndSessions();
           break;
       }
+      if (seq !== state.loadSeq) return;
+      state.lastLoadedAt = new Date();
+      const fresh = el("data-freshness");
+      if (fresh) {
+        fresh.textContent =
+          "Updated " + state.lastLoadedAt.toLocaleTimeString();
+        fresh.classList.remove("is-stale");
+      }
+      el("view-alert").classList.add("hidden");
     } catch (err) {
+      if (seq !== state.loadSeq) return;
+      const fresh = el("data-freshness");
+      if (fresh) {
+        fresh.textContent = state.lastLoadedAt
+          ? "Stale · " + state.lastLoadedAt.toLocaleTimeString()
+          : "Load failed";
+        fresh.classList.add("is-stale");
+      }
+      el("view-alert-text").textContent =
+        "Could not refresh this view: " +
+        err.message +
+        " Showing previous data where available.";
+      el("view-alert").classList.remove("hidden");
       showToast(err.message, "err");
+    } finally {
+      if (section) {
+        section.removeAttribute("aria-busy");
+        section.classList.remove("is-loading");
+      }
+      if (seq === state.loadSeq && refreshBtn) refreshBtn.disabled = false;
     }
   }
 
@@ -1596,21 +2221,63 @@
     const digits = "23456789";
     const syms = "!@#$%^&*-_=+";
     const all = upper + lower + digits + syms;
-    const buf = new Uint32Array(20);
-    window.crypto.getRandomValues(buf);
-    const out = [
-      upper[buf[0] % upper.length],
-      lower[buf[1] % lower.length],
-      digits[buf[2] % digits.length],
-      syms[buf[3] % syms.length],
-    ];
-    for (let i = 4; i < 20; i++) {
-      out.push(all[buf[i] % all.length]);
+    const pick = (chars) => {
+      // Rejection sampling avoids modulo bias.
+      const limit = Math.floor(0xffffffff / chars.length) * chars.length;
+      const buf = new Uint32Array(1);
+      do {
+        window.crypto.getRandomValues(buf);
+      } while (buf[0] >= limit);
+      return chars[buf[0] % chars.length];
+    };
+    const out = [pick(upper), pick(lower), pick(digits), pick(syms)];
+    while (out.length < 20) out.push(pick(all));
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(
+        (window.crypto.getRandomValues(new Uint32Array(1))[0] / 0x100000000) *
+          (i + 1),
+      );
+      [out[i], out[j]] = [out[j], out[i]];
     }
     return out.join("");
   }
 
   function wireEvents() {
+    initTabs();
+    const nonDirtyForms = new Set(["login-form", "dns-check-form", "sim-form"]);
+    const onFormEdit = (e) => {
+      const form = e.target.closest && e.target.closest("form");
+      if (form && !nonDirtyForms.has(form.id)) markFormDirty(form);
+    };
+    document.addEventListener("input", onFormEdit);
+    document.addEventListener("change", onFormEdit);
+    window.addEventListener("beforeunload", (e) => {
+      if (anyDirtyForm()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+    window.addEventListener("hashchange", () => {
+      if (state.suppressHash || !state.authenticated) return;
+      const { view, tab } = readHash();
+      if (VIEW_META[view] && view !== state.currentView) {
+        switchView(view);
+      }
+      if (tab && state.activeTabs[state.currentView] !== undefined) {
+        switchSubTab(state.currentView, tab);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (!el("confirm-modal").classList.contains("hidden")) return;
+      if (el("sidebar").classList.contains("open")) {
+        setSidebarOpen(false, true);
+      } else if (!el("task-drawer").classList.contains("hidden")) {
+        closeTaskDrawer(true);
+      }
+    });
+    el("view-alert-retry").addEventListener("click", loadActiveView);
+
     // Login & Logout
     el("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1665,15 +2332,15 @@
     document.querySelectorAll("[data-nav-jump]").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.navJump));
     });
-    el("mobile-more-btn").addEventListener("click", () => {
-      el("sidebar").classList.add("open");
-      el("sidebar-overlay").classList.remove("hidden");
-    });
-    el("sidebar-open").addEventListener("click", () => {
-      el("sidebar").classList.add("open");
-      el("sidebar-overlay").classList.remove("hidden");
-    });
-    el("sidebar-close").addEventListener("click", closeMobileSidebar);
+    el("mobile-more-btn").addEventListener("click", () =>
+      setSidebarOpen(true, false),
+    );
+    el("sidebar-open").addEventListener("click", () =>
+      setSidebarOpen(true, false),
+    );
+    el("sidebar-close").addEventListener("click", () =>
+      setSidebarOpen(false, true),
+    );
     el("sidebar-overlay").addEventListener("click", closeMobileSidebar);
     el("refresh-view-btn").addEventListener("click", loadActiveView);
 
@@ -1687,17 +2354,15 @@
     });
 
     const toggleTheme = () => {
-      const next =
-        document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-      applyTheme(next);
+      applyTheme(effectiveTheme() === "dark" ? "light" : "dark", true);
     };
     el("theme-toggle").addEventListener("click", toggleTheme);
     el("login-theme-toggle").addEventListener("click", toggleTheme);
 
     // Task Drawer Controls
-    el("activity-pill").addEventListener("click", openTaskDrawer);
-    el("task-close-btn").addEventListener("click", closeTaskDrawer);
-    el("task-hide-btn").addEventListener("click", closeTaskDrawer);
+    el("activity-pill").addEventListener("click", () => openTaskDrawer(true));
+    el("task-close-btn").addEventListener("click", () => closeTaskDrawer(true));
+    el("task-hide-btn").addEventListener("click", () => closeTaskDrawer(true));
     el("task-copy-btn").addEventListener("click", () =>
       copyText(el("task-output").textContent, "Operation output"),
     );
@@ -1776,20 +2441,40 @@
         confirmLabel: "Issue Certificate",
       });
       if (!ok) return;
-      runOperation("api/certs/issue", {
-        domain: dom,
-        email,
-        apply_mode: applyMode,
-      });
+      runOperation(
+        "api/certs/issue",
+        { domain: dom, email, apply_mode: applyMode },
+        { button: submitButton(e), form: el("cert-issue-form") },
+      );
     });
 
-    el("cert-self-signed-form").addEventListener("submit", (e) => {
+    el("cert-self-signed-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      runOperation("api/certs/self-signed", {
-        host: el("cert-ss-host").value.trim(),
-        days: Number(el("cert-ss-days").value || 3650),
-        apply_mode: el("cert-ss-apply").value,
-      });
+      const applyMode = el("cert-ss-apply").value;
+      if (applyMode !== "none") {
+        const ok = await askConfirm({
+          title: "Generate & Apply Self-Signed Certificate",
+          message:
+            "Generate a self-signed certificate and apply it to " +
+            (applyMode === "caddy" ? "Caddy" : "the 3X-UI panel") +
+            "?",
+          bullets: [
+            "Browsers will warn until the certificate is trusted.",
+            "The target service reloads/restarts to serve it.",
+          ],
+          confirmLabel: "Generate & Apply",
+        });
+        if (!ok) return;
+      }
+      runOperation(
+        "api/certs/self-signed",
+        {
+          host: el("cert-ss-host").value.trim(),
+          days: Number(el("cert-ss-days").value || 3650),
+          apply_mode: applyMode,
+        },
+        { button: submitButton(e), form: el("cert-self-signed-form") },
+      );
     });
 
     // Network, Domains & Proxy
@@ -1851,7 +2536,11 @@
           use_panel_cert: el("px-use-panel-cert").checked,
           use_sub_cert: el("px-use-sub-cert").checked,
         },
-        { method: "PUT" },
+        {
+          method: "PUT",
+          button: submitButton(e),
+          form: el("proxy-config-form"),
+        },
       );
     });
 
@@ -1865,12 +2554,13 @@
         confirmLabel: "Disable Proxy",
       });
       if (!ok) return;
-      runOperation("api/network/proxy/disable", {});
+      runOperation("api/network/proxy/disable", {}, { button: el("px-disable-btn") });
     });
 
     document.querySelectorAll("[data-listen-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         el("ps-listen-ip").value = btn.dataset.listenPreset;
+        markFormDirty(el("panel-settings-form"));
       });
     });
 
@@ -1885,7 +2575,7 @@
       runOperation(
         "api/network/panel",
         { randomize_path: true },
-        { method: "PUT" },
+        { method: "PUT", button: el("ps-randomize-path-btn") },
       );
     });
 
@@ -1908,14 +2598,27 @@
           session_max_age: Number(el("ps-session-age").value || 60),
           web_domain: el("ps-webdomain").value.trim(),
         },
-        { method: "PUT" },
+        {
+          method: "PUT",
+          button: submitButton(e),
+          form: el("panel-settings-form"),
+        },
       );
     });
 
+    let pcRemaskTimer = null;
     el("pc-gen-btn").addEventListener("click", () => {
       el("pc-pass").value = generateStrongPassword();
       el("pc-pass").type = "text";
+      markFormDirty(el("panel-creds-form"));
+      if (pcRemaskTimer) window.clearTimeout(pcRemaskTimer);
+      pcRemaskTimer = window.setTimeout(() => {
+        el("pc-pass").type = "password";
+      }, 15000);
     });
+    el("pc-copy-btn").addEventListener("click", () =>
+      copyText(el("pc-pass").value, "Generated password"),
+    );
 
     el("panel-creds-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1932,11 +2635,18 @@
         confirmLabel: "Update Credentials",
       });
       if (!ok) return;
-      await runOperation("api/network/panel/credentials", {
-        username: user,
-        password: pw,
-      });
-      el("pc-pass").value = "";
+      await runOperation(
+        "api/network/panel/credentials",
+        { username: user, password: pw },
+        {
+          button: submitButton(e),
+          form: el("panel-creds-form"),
+          onComplete: (job) => {
+            // Clear only after the job succeeds, not on acceptance.
+            if (job && job.status === "succeeded") el("pc-pass").value = "";
+          },
+        },
+      );
     });
 
     el("pc-reset-2fa-btn").addEventListener("click", async () => {
@@ -1947,11 +2657,20 @@
         confirmLabel: "Reset 2FA",
       });
       if (!ok) return;
-      runOperation("api/network/panel/reset-2fa", {});
+      runOperation("api/network/panel/reset-2fa", {}, { button: el("pc-reset-2fa-btn") });
     });
 
-    el("sub-settings-form").addEventListener("submit", (e) => {
+    el("sub-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const ok = await askConfirm({
+        title: "Apply Subscription Settings",
+        message: "Save subscription server configuration?",
+        bullets: [
+          "The 3X-UI subscription server restarts; existing subscription links may change if path/domain/port changed.",
+        ],
+        confirmLabel: "Apply Subscription Config",
+      });
+      if (!ok) return;
       runOperation(
         "api/network/subscription",
         {
@@ -1965,7 +2684,11 @@
           json_path: el("sub-json-path").value.trim(),
           encrypt: el("sub-encrypt").checked,
         },
-        { method: "PUT" },
+        {
+          method: "PUT",
+          button: submitButton(e),
+          form: el("sub-settings-form"),
+        },
       );
     });
 
@@ -2012,15 +2735,27 @@
         { button: el("fw-sync-btn") },
       );
     });
-    el("fw-refresh-btn").addEventListener("click", loadNetwork);
+    el("fw-refresh-btn").addEventListener("click", () => loadActiveView());
 
-    el("firewall-port-form").addEventListener("submit", (e) => {
+    el("firewall-port-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      runOperation("api/network/firewall", {
-        action: "open",
-        port: Number(el("fw-port").value),
-        proto: el("fw-proto").value,
+      const port = Number(el("fw-port").value);
+      const proto = el("fw-proto").value;
+      const ok = await askConfirm({
+        title: "Open Firewall Port",
+        message: "Allow inbound traffic on port " + port + "/" + proto + "?",
+        bullets: [
+          "This exposes whatever listens on that port to the network.",
+          "Only open ports you intend to serve publicly.",
+        ],
+        confirmLabel: "Open Port",
       });
+      if (!ok) return;
+      runOperation(
+        "api/network/firewall",
+        { action: "open", port, proto },
+        { button: el("fw-open-btn"), form: el("firewall-port-form") },
+      );
     });
 
     el("fw-close-btn").addEventListener("click", async () => {
@@ -2041,13 +2776,18 @@
         confirmLabel: "Close Port",
       });
       if (!ok) return;
-      runOperation("api/network/firewall", { action: "close", port, proto });
+      runOperation(
+        "api/network/firewall",
+        { action: "close", port, proto },
+        { button: el("fw-close-btn") },
+      );
     });
 
     // Probe & Decoy
     document.querySelectorAll("[data-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         el("probe-target").value = btn.dataset.preset;
+        markFormDirty(el("probe-form"));
       });
     });
 
@@ -2073,11 +2813,12 @@
     el("probe-run-health-btn").addEventListener("click", async () => {
       try {
         const res = await api("api/probe/check", { method: "POST", body: {} });
+        const healthy = !!(res.state && res.state.primary_ok);
         showToast(
           "Active state: " + (res.state ? res.state.active_state : "checked"),
-          "ok",
+          healthy ? "ok" : "err",
         );
-        loadProbeAndDecoy();
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
@@ -2085,6 +2826,7 @@
 
     el("probe-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      await guardMutation("PUT api/probe", submitButton(e), async () => {
       try {
         await api("api/probe", {
           method: "PUT",
@@ -2108,10 +2850,12 @@
           },
         });
         showToast("Probe redirection rules saved and synced to Caddy.", "ok");
-        loadProbeAndDecoy();
+        markFormClean("probe-form");
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+      });
     });
 
     el("sim-preset-browser").addEventListener("click", () => {
@@ -2147,7 +2891,7 @@
         const box = el("sim-result");
         box.textContent =
           "Decision: " +
-          res.decision.toUpperCase() +
+          String(res.decision || "unknown").toUpperCase() +
           " (" +
           res.status +
           " -> " +
@@ -2166,22 +2910,41 @@
 
     el("decoy-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      try {
-        await api("api/decoy", {
-          method: "PUT",
-          body: {
-            theme: el("decoy-theme").value,
-            site_name: el("decoy-name").value.trim(),
-            tagline: el("decoy-tagline").value.trim(),
-            contact_email: el("decoy-email").value.trim(),
-            custom_html: el("decoy-custom-html").value,
-          },
+      const customHtml = el("decoy-custom-html").value;
+      // F-04b: never silently replace active custom HTML with template.
+      if (state.decoyCustomActive && !customHtml.trim()) {
+        const ok = await askConfirm({
+          title: "Replace Custom HTML?",
+          tone: "danger",
+          message:
+            "Custom HTML is currently active and the override box is empty. Applying will replace your custom site with the built-in template.",
+          bullets: [
+            "Cancel to keep the custom HTML untouched.",
+            "To keep it while changing name/tagline, paste the custom HTML into the box first.",
+          ],
+          confirmLabel: "Replace With Template",
         });
-        showToast("Decoy website updated.", "ok");
-        loadProbeAndDecoy();
-      } catch (err) {
-        showToast(err.message, "err");
+        if (!ok) return;
       }
+      await guardMutation("PUT api/decoy", submitButton(e), async () => {
+        try {
+          await api("api/decoy", {
+            method: "PUT",
+            body: {
+              theme: el("decoy-theme").value,
+              site_name: el("decoy-name").value.trim(),
+              tagline: el("decoy-tagline").value.trim(),
+              contact_email: el("decoy-email").value.trim(),
+              custom_html: customHtml,
+            },
+          });
+          showToast("Decoy website updated.", "ok");
+          markFormClean("decoy-form");
+          loadActiveView();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
     // Inbounds, Xray & Audit
@@ -2226,7 +2989,11 @@
         confirmLabel: "Deploy Stack",
       });
       if (!ok) return;
-      runOperation("api/deploy", { db_type: dbType, pg_user: pgUser });
+      runOperation(
+        "api/deploy",
+        { db_type: dbType, pg_user: pgUser },
+        { button: submitButton(e), form: el("deploy-form") },
+      );
     });
 
     el("check-self-update-btn").addEventListener("click", async () => {
@@ -2290,16 +3057,20 @@
       runOperation(
         "api/self-update",
         { target, force },
-        { button: el("self-update-btn") },
+        { button: el("self-update-btn"), form: el("self-update-form") },
       );
     });
 
-    el("compat-refresh-btn").addEventListener("click", loadCompatAndDeploy);
+    el("compat-refresh-btn").addEventListener("click", () => loadActiveView());
 
     el("compat-test-form").addEventListener("submit", (e) => {
       e.preventDefault();
       const tag = el("compat-test-tag").value.trim();
-      runOperation("api/compat/test", { tag });
+      runOperation(
+        "api/compat/test",
+        { tag },
+        { button: submitButton(e), form: el("compat-test-form") },
+      );
     });
 
     el("update-form").addEventListener("submit", async (e) => {
@@ -2316,7 +3087,11 @@
         confirmLabel: "Pull & Update",
       });
       if (!ok) return;
-      runOperation("api/update", { tag: tag || null, force_compat: force });
+      runOperation(
+        "api/update",
+        { tag: tag || null, force_compat: force },
+        { button: submitButton(e), form: el("update-form") },
+      );
     });
 
     el("rollback-btn").addEventListener("click", async () => {
@@ -2345,6 +3120,7 @@
         confirmLabel: "Prune Archives",
       });
       if (!ok) return;
+      await guardMutation("POST api/backups/prune", submitButton(e), async () => {
       try {
         const res = await api("api/backups/prune", {
           method: "POST",
@@ -2356,14 +3132,17 @@
             " old archive(s).",
           "ok",
         );
-        loadOperations();
+        markFormClean("prune-form");
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+      });
     });
 
     el("backup-cron-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      await guardMutation("PUT api/backups/cron", submitButton(e), async () => {
       try {
         await api("api/backups/cron", {
           method: "PUT",
@@ -2374,10 +3153,12 @@
           },
         });
         showToast("Backup cron schedule updated.", "ok");
-        loadOperations();
+        markFormClean("backup-cron-form");
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+      });
     });
 
     document.querySelectorAll("[data-geo]").forEach((btn) => {
@@ -2393,19 +3174,15 @@
       });
     });
 
-    el("logs-refresh-btn").addEventListener("click", () => {
-      loadOperations().catch((err) => showToast(err.message, "err"));
-    });
-    el("log-source").addEventListener("change", () => {
-      loadOperations().catch((err) => showToast(err.message, "err"));
-    });
-    el("log-level").addEventListener("change", () => {
-      loadOperations().catch((err) => showToast(err.message, "err"));
-    });
+    const reloadLogs = () =>
+      loadLogsOnly().catch((err) => showToast(err.message, "err"));
+    el("logs-refresh-btn").addEventListener("click", reloadLogs);
+    el("log-source").addEventListener("change", reloadLogs);
+    el("log-level").addEventListener("change", reloadLogs);
     el("log-query").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        loadOperations().catch((err) => showToast(err.message, "err"));
+        reloadLogs();
       }
     });
     el("health-diag-btn").addEventListener("click", async () => {
@@ -2421,9 +3198,9 @@
         setBusy(btn, false);
       }
     });
-    el("history-refresh-btn").addEventListener("click", () => {
-      loadOperations().catch((err) => showToast(err.message, "err"));
-    });
+    el("history-refresh-btn").addEventListener("click", () =>
+      loadActiveView(),
+    );
 
     // Settings & Sessions
     el("password-form").addEventListener("submit", async (e) => {
@@ -2435,6 +3212,10 @@
         showToast("New passwords do not match.", "err");
         return;
       }
+      await guardMutation(
+        "POST api/auth/change-password",
+        submitButton(e),
+        async () => {
       try {
         const res = await api("api/auth/change-password", {
           method: "POST",
@@ -2445,14 +3226,21 @@
         el("pw-new").value = "";
         el("pw-confirm").value = "";
         showToast(res.message || "Password updated.", "ok");
-        loadSettingsAndSessions();
+        markFormClean("password-form");
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+        },
+      );
     });
 
     el("webpanel-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      await guardMutation(
+        "PUT api/webpanel/settings",
+        submitButton(e),
+        async () => {
       try {
         const idleMin = Number(el("wp-idle-input").value || 30);
         await api("api/webpanel/settings", {
@@ -2460,10 +3248,13 @@
           body: { idle_minutes: idleMin },
         });
         showToast("Session idle timeout updated.", "ok");
-        loadSettingsAndSessions();
+        markFormClean("webpanel-settings-form");
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+        },
+      );
     });
 
     el("revoke-others-btn").addEventListener("click", async () => {
@@ -2474,22 +3265,315 @@
         confirmLabel: "Revoke Sessions",
       });
       if (!ok) return;
+      await guardMutation(
+        "POST api/auth/sessions/revoke-others",
+        el("revoke-others-btn"),
+        async () => {
       try {
         const res = await api("api/auth/sessions/revoke-others", {
           method: "POST",
           body: {},
         });
         showToast("Revoked " + (res.revoked || 0) + " session(s).", "ok");
-        loadSettingsAndSessions();
+        loadActiveView();
       } catch (err) {
         showToast(err.message, "err");
       }
+        },
+      );
+    });
+  }
+
+
+  /* ── Topbar: command palette, alerts, profile menu ── */
+  let currentAlerts = [];
+  let currentAlertTone = "warn";
+  let alertsLoaded = false;
+
+  function setAlerts(alerts, tone) {
+    currentAlerts = alerts.slice();
+    currentAlertTone = tone || "warn";
+    alertsLoaded = true;
+    const badge = el("alerts-badge");
+    badge.textContent = String(currentAlerts.length);
+    badge.classList.toggle("hidden", currentAlerts.length === 0);
+    el("alerts-btn").setAttribute(
+      "aria-label",
+      currentAlerts.length
+        ? "Alerts, " + currentAlerts.length + " active"
+        : "Alerts, none active",
+    );
+    renderAlerts();
+  }
+
+  function renderAlerts() {
+    const list = el("alerts-list");
+    clearNode(list);
+    if (!alertsLoaded) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "Checking server health...";
+      list.appendChild(p);
+      return;
+    }
+    if (!currentAlerts.length) {
+      const item = document.createElement("div");
+      item.className = "popover-item";
+      const dot = document.createElement("span");
+      dot.className = "popover-dot ok";
+      const text = document.createElement("span");
+      text.textContent = "No active alerts. Health and certificates look fine.";
+      item.appendChild(dot);
+      item.appendChild(text);
+      list.appendChild(item);
+      return;
+    }
+    currentAlerts.forEach((msg) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "popover-item";
+      const dot = document.createElement("span");
+      dot.className = "popover-dot" + (currentAlertTone === "err" ? " err" : "");
+      const text = document.createElement("span");
+      text.textContent = msg;
+      item.appendChild(dot);
+      item.appendChild(text);
+      item.addEventListener("click", () => {
+        closePopovers();
+        switchView("overview");
+      });
+      list.appendChild(item);
+    });
+  }
+
+  async function refreshAlerts() {
+    try {
+      const data = await api("api/overview");
+      const summary = data.summary || {};
+      const hs =
+        summary.health_status || (data.deployed ? "healthy" : "not_deployed");
+      const alerts = [];
+      if (hs === "degraded" || hs === "attention")
+        alerts.push("Health status: " + hs.replace("_", " ") + ".");
+      if (summary.certs_expired)
+        alerts.push(summary.certs_expired + " certificate(s) expired.");
+      if (summary.certs_expiring)
+        alerts.push(summary.certs_expiring + " certificate(s) expiring soon.");
+      setAlerts(alerts, hs === "degraded" || summary.certs_expired ? "err" : "warn");
+    } catch (_err) {
+      // Keep last known alerts; the view alert surfaces load errors.
+    }
+  }
+
+  function closePopovers() {
+    el("alerts-popover").classList.add("hidden");
+    el("profile-menu").classList.add("hidden");
+    el("alerts-btn").setAttribute("aria-expanded", "false");
+    el("profile-btn").setAttribute("aria-expanded", "false");
+  }
+
+  function togglePopover(popId, btnId) {
+    const pop = el(popId);
+    const willOpen = pop.classList.contains("hidden");
+    closePopovers();
+    if (willOpen) {
+      pop.classList.remove("hidden");
+      el(btnId).setAttribute("aria-expanded", "true");
+    }
+    return willOpen;
+  }
+
+  const PALETTE_SECTIONS = [
+    ["overview", "Dashboard", "health containers metrics load memory disk"],
+    ["certs", "SSL Certificates", "tls https lets encrypt renew revoke expiry"],
+    ["network", "Domains & Network", "caddy proxy domain dns bbr firewall port listen subscription"],
+    ["probe", "Decoy & Stealth", "probe redirect bot decoy simulator stealth"],
+    ["inbounds", "Inbounds & Audit", "xray listeners protocols security compliance audit"],
+    ["deploy", "Deploy & Updates", "install redeploy version update rollback geo"],
+    ["operations", "Backups, Logs & History", "backup restore logs jobs history cron"],
+    ["settings", "Settings & Access", "password sessions webpanel access credentials"],
+  ];
+
+  let paletteItems = [];
+  let paletteIndex = 0;
+
+  function paletteEntries(query) {
+    const q = query.trim().toLowerCase();
+    const entries = [];
+    PALETTE_SECTIONS.forEach(([view, title, keys]) => {
+      if (!q || (title + " " + keys).toLowerCase().includes(q)) {
+        entries.push({
+          group: "Sections",
+          title,
+          hint: (VIEW_META[view] || ["", ""])[1],
+          run: () => switchView(view),
+        });
+      }
+    });
+    const actions = [
+      ["Refresh current view", "reload data", () => loadActiveView()],
+      ["Open operation console", "jobs progress output", () => openTaskDrawer(true)],
+      ["Toggle theme", "light dark appearance", () =>
+        applyTheme(effectiveTheme() === "dark" ? "light" : "dark", true)],
+      ["Back up now", "snapshot archive", () => {
+        switchView("overview");
+        runOperation("api/backups", {}, { button: el("hero-backup-btn") });
+      }],
+      ["Sign out", "logout session", () => el("logout-btn").click()],
+    ];
+    actions.forEach(([title, keys, run]) => {
+      if (!q || (title + " " + keys).toLowerCase().includes(q)) {
+        entries.push({ group: "Actions", title, hint: "", run });
+      }
+    });
+    return entries;
+  }
+
+  function renderPalette() {
+    const box = el("palette-results");
+    clearNode(box);
+    paletteItems = paletteEntries(el("palette-input").value);
+    if (paletteIndex >= paletteItems.length) paletteIndex = 0;
+    if (!paletteItems.length) {
+      const empty = document.createElement("div");
+      empty.className = "palette-empty";
+      empty.textContent = "No section or action matches that search.";
+      box.appendChild(empty);
+      return;
+    }
+    let lastGroup = "";
+    paletteItems.forEach((entry, i) => {
+      if (entry.group !== lastGroup) {
+        lastGroup = entry.group;
+        const label = document.createElement("div");
+        label.className = "palette-group-label";
+        label.textContent = entry.group;
+        box.appendChild(label);
+      }
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "palette-item" + (i === paletteIndex ? " active" : "");
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", i === paletteIndex ? "true" : "false");
+      const main = document.createElement("span");
+      main.className = "palette-item-main";
+      const title = document.createElement("span");
+      title.className = "palette-item-title";
+      title.textContent = entry.title;
+      main.appendChild(title);
+      if (entry.hint) {
+        const hint = document.createElement("span");
+        hint.className = "palette-item-hint";
+        hint.textContent = "  " + entry.hint;
+        main.appendChild(hint);
+      }
+      item.appendChild(main);
+      item.addEventListener("click", () => runPaletteEntry(i));
+      item.addEventListener("mouseenter", () => {
+        paletteIndex = i;
+        renderPaletteActive();
+      });
+      box.appendChild(item);
+    });
+  }
+
+  function renderPaletteActive() {
+    el("palette-results")
+      .querySelectorAll(".palette-item")
+      .forEach((node, i) => {
+        node.classList.toggle("active", i === paletteIndex);
+        node.setAttribute("aria-selected", i === paletteIndex ? "true" : "false");
+      });
+  }
+
+  function runPaletteEntry(i) {
+    const entry = paletteItems[i];
+    closePalette();
+    if (entry) entry.run();
+  }
+
+  function openPalette() {
+    if (!state.authenticated) return;
+    closePopovers();
+    el("palette-backdrop").classList.remove("hidden");
+    const input = el("palette-input");
+    input.value = "";
+    paletteIndex = 0;
+    renderPalette();
+    input.focus();
+  }
+
+  function closePalette() {
+    el("palette-backdrop").classList.add("hidden");
+  }
+
+  function wireTopbar() {
+    el("topbar-search").addEventListener("click", openPalette);
+    el("palette-backdrop").addEventListener("click", (e) => {
+      if (e.target === el("palette-backdrop")) closePalette();
+    });
+    el("palette-input").addEventListener("input", () => {
+      paletteIndex = 0;
+      renderPalette();
+    });
+    el("palette-input").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!paletteItems.length) return;
+        paletteIndex =
+          (paletteIndex + (e.key === "ArrowDown" ? 1 : -1) + paletteItems.length) %
+          paletteItems.length;
+        renderPaletteActive();
+        const active = el("palette-results").querySelector(".palette-item.active");
+        if (active) active.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        runPaletteEntry(paletteIndex);
+      } else if (e.key === "Escape") {
+        closePalette();
+        el("topbar-search").focus();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (el("palette-backdrop").classList.contains("hidden")) openPalette();
+        else closePalette();
+      } else if (e.key === "Escape") {
+        closePopovers();
+      }
+    });
+    el("alerts-btn").addEventListener("click", () => {
+      if (togglePopover("alerts-popover", "alerts-btn")) {
+        renderAlerts();
+        refreshAlerts();
+      }
+    });
+    el("profile-btn").addEventListener("click", () =>
+      togglePopover("profile-menu", "profile-btn"),
+    );
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".popover-wrap")) closePopovers();
+    });
+    el("menu-settings-btn").addEventListener("click", () => {
+      closePopovers();
+      switchView("settings");
+    });
+    el("menu-theme-btn").addEventListener("click", () => {
+      closePopovers();
+      applyTheme(effectiveTheme() === "dark" ? "light" : "dark", true);
+    });
+    el("menu-logout-btn").addEventListener("click", () => {
+      closePopovers();
+      el("logout-btn").click();
     });
   }
 
   async function bootstrap() {
     initTheme();
     wireEvents();
+    wireTopbar();
+    renderAlerts();
     try {
       const status = await api("api/auth/status");
       state.domain = status.domain || window.location.hostname;
@@ -2504,6 +3588,14 @@
         pill.textContent =
           "Domain: " + state.domain + " (" + state.basePath + ")";
         pill.classList.remove("hidden");
+      }
+      const { view, tab } = readHash();
+      if (VIEW_META[view]) {
+        state.currentView = view;
+        if (tab && state.activeTabs[view] !== undefined) {
+          state.activeTabs[view] = tab;
+          switchSubTab(view, tab);
+        }
       }
       if (status.authenticated) {
         setLoggedIn(status);

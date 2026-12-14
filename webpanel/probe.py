@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
 import ssl
 import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 DOMAIN_RE = re.compile(
@@ -156,8 +156,26 @@ def normalize_redirect_url(raw: str) -> str:
 
 
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True unless the address is a globally routable unicast address.
+
+    ``is_global`` is the primary check: it rejects CGNAT 100.64/10,
+    documentation/benchmarking ranges and other special registries that
+    ``is_private`` misses. Embedded IPv4 forms (mapped/6to4/Teredo) are
+    unwrapped and checked too, since DNS can return them.
+    """
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        for embedded in (ip_obj.ipv4_mapped, ip_obj.sixtofour, ip_obj.teredo):
+            if embedded is not None:
+                # teredo is a (server, client) tuple; check both ends.
+                candidates = embedded if isinstance(embedded, tuple) else (embedded,)
+                if any(_is_disallowed_ip(c) for c in candidates):
+                    return True
+                # A mapped/6to4 form of a public IPv4 is still not a plain
+                # global target we are willing to connect to.
+                return True
     return bool(
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -166,9 +184,79 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
-def validate_redirect_url(url: str) -> tuple[bool, str]:
-    """Validate an external HTTP/HTTPS redirect destination against SSRF & injection."""
-    if not url:
+_INTERNAL_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".corp",
+    ".home",
+    ".lan",
+    ".intranet",
+    ".private",
+)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+
+
+def _looks_like_numeric_ip(host: str) -> bool:
+    """Detect inet_aton-style numeric IP encodings (H1).
+
+    Resolvers accept 0177.0.0.1 (octal), 127.000.0.1, 0x7f.0.0.1 (hex) and
+    127.1 (short form). Any host whose final label is numeric/hex is not a
+    legitimate public DNS name (real TLDs contain a letter), so reject it
+    unless it already parsed as a canonical IP literal.
+    """
+    labels = host.split(".")
+    if not labels:
+        return True
+    if all(_NUMERIC_LABEL_RE.fullmatch(label) for label in labels):
+        return True
+    return bool(_NUMERIC_LABEL_RE.fullmatch(labels[-1]))
+
+
+def resolve_public_host(host: str, port: int) -> tuple[bool, list[str], str]:
+    """Resolve ``host`` and require every result to be a global IP (H1).
+
+    Rejecting when *any* A/AAAA result is non-global defeats DNS-rebinding
+    answers that mix public and private addresses. Returns validated IP
+    strings the caller must connect to directly (pinning), so a second
+    resolution at connect time cannot substitute a different address.
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        return False, [], f"Redirect hostname does not resolve: {host} ({exc})"
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]  # strip any zone id
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False, [], f"Redirect hostname resolved to an invalid address: {host}"
+        if _is_disallowed_ip(ip_obj):
+            return False, [], (
+                "Redirect hostname resolves to a private, loopback, "
+                "link-local, CGNAT, or otherwise non-global address."
+            )
+        if raw_ip not in ips:
+            ips.append(raw_ip)
+    if not ips:
+        return False, [], f"Redirect hostname does not resolve: {host}"
+    return True, ips, ""
+
+
+def validate_redirect_url(url: str, resolve_dns: bool = True) -> tuple[bool, str]:
+    """Validate an external HTTP/HTTPS redirect destination against SSRF & injection.
+
+    With ``resolve_dns`` (the default) hostnames are resolved and every
+    resolved address must be global; this runs at configuration-validation
+    time and again at probe time, where the connection is pinned to a
+    validated address (see ``check_target_reachability``).
+    """
+    if not url or not isinstance(url, str):
         return False, "Redirect URL cannot be empty."
     if len(url) > 512:
         return False, "Redirect URL is too long (max 512 chars)."
@@ -177,31 +265,46 @@ def validate_redirect_url(url: str) -> tuple[bool, str]:
 
     try:
         parsed = urllib.parse.urlsplit(url)
+        # .port/.hostname raise ValueError on out-of-range/non-numeric ports
+        # and malformed bracketed hosts; never let that escape (M10).
+        port = parsed.port
+        username = parsed.username
+        password = parsed.password
+        host = (parsed.hostname or "").strip().lower()
     except ValueError:
-        return False, "Malformed URL."
+        return False, "Malformed URL (invalid host or port)."
 
     if parsed.scheme.lower() not in ("http", "https"):
         return False, "Redirect URL must start with http:// or https://."
-    if parsed.username or parsed.password:
+    if username or password:
         return False, "Redirect URL cannot contain embedded credentials."
+    if port is not None and not (1 <= port <= 65535):
+        return False, "Invalid port in redirect URL."
 
-    host = (parsed.hostname or "").strip().lower()
+    host = host.rstrip(".")
     if not host:
         return False, "Redirect URL is missing a hostname."
-    if host in ("localhost",) or host.endswith((".localhost", ".local", ".internal")):
+    if host == "localhost" or host.endswith(_INTERNAL_SUFFIXES):
         return False, "Loopback or internal hostnames cannot be used as redirect targets."
 
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
-        if not DOMAIN_RE.fullmatch(host):
-            return False, f"Invalid redirect hostname: {host}"
-    else:
+        ip_obj = None
+    if ip_obj is not None:
         if _is_disallowed_ip(ip_obj):
-            return False, "Private, loopback, link-local, or reserved IPs cannot be used as redirect targets."
+            return False, "Private, loopback, link-local, CGNAT, or reserved IPs cannot be used as redirect targets."
+        return True, ""
 
-    if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        return False, "Invalid port in redirect URL."
+    if _looks_like_numeric_ip(host):
+        return False, "Numeric IP encodings (octal/hex/short forms) cannot be used as redirect targets."
+    if "." not in host or not DOMAIN_RE.fullmatch(host):
+        return False, f"Invalid redirect hostname: {host}"
+    if resolve_dns:
+        effective_port = port or (443 if parsed.scheme.lower() == "https" else 80)
+        ok_r, _ips, err_r = resolve_public_host(host, effective_port)
+        if not ok_r:
+            return False, err_r
     return True, ""
 
 
@@ -212,6 +315,8 @@ def validate_cidr_csv(raw: str) -> tuple[bool, list[str], str]:
         token = part.strip()
         if not token:
             continue
+        if len(items) >= 50:
+            return False, [], "Too many IP/CIDR entries (max 50)."
         try:
             net = ipaddress.ip_network(token, strict=False)
         except ValueError:
@@ -227,6 +332,8 @@ def validate_token_csv(raw: str, is_path: bool = False) -> tuple[bool, list[str]
         token = part.strip()
         if not token:
             continue
+        if len(items) >= 50:
+            return False, [], "Too many custom rules (max 50)."
         if len(token) > 120 or FORBIDDEN_URL_CHARS.search(token):
             return False, [], f"Forbidden characters or excessive length in rule: {token}"
         if is_path:
@@ -423,9 +530,30 @@ def load_probe_state(path: str) -> dict[str, Any]:
         with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if isinstance(raw, dict):
-            default_state.update(raw)
+            for key in default_state:
+                if key in raw:
+                    default_state[key] = raw[key]
     except Exception:  # noqa: BLE001, S110
         pass
+    # Normalize types so planted/corrupt state cannot crash callers (M10).
+    try:
+        default_state["consecutive_failures"] = max(0, int(default_state["consecutive_failures"]))
+    except (TypeError, ValueError):
+        default_state["consecutive_failures"] = 0
+    for key in ("primary_status", "primary_latency_ms"):
+        try:
+            default_state[key] = int(default_state[key])
+        except (TypeError, ValueError):
+            default_state[key] = 0
+    for key in ("primary_ok", "secondary_ok"):
+        default_state[key] = bool(default_state[key])
+    for key in ("active_state", "effective_target", "reason", "last_checked",
+                "primary_error", "secondary_error"):
+        default_state[key] = str(default_state[key] or "")[:512]
+    if default_state["active_state"] not in (
+        "primary", "disabled", "fallback_secondary", "fallback_decoy", "fallback_404"
+    ):
+        default_state["active_state"] = "primary"
     return default_state
 
 
@@ -449,13 +577,61 @@ def save_probe_state(path: str, state: dict[str, Any]) -> None:
         raise
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+def _probe_once(
+    scheme: str, host: str, port: int, pinned_ip: str, path: str, method: str, timeout: float
+) -> int:
+    """One HTTP(S) request to a pre-validated IP; Host/SNI keep the name.
+
+    Connecting to the validated address (instead of letting a library
+    re-resolve the hostname) closes the DNS-rebinding TOCTOU window, and
+    using a raw socket means http_proxy/https_proxy environment variables
+    can never reroute the probe. Redirects are never followed.
+    """
+    host_header = host if port in (80, 443) else f"{host}:{port}"
+    headers = {
+        "Host": host_header,
+        "User-Agent": "Mozilla/5.0 (compatible; MeridianHealthProbe/1.0)",
+        "Accept": "*/*",
+        "Connection": "close",
+    }
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ctx
+        )
+
+        def _connect_pinned() -> None:
+            raw_sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+            conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+
+        conn.connect = _connect_pinned  # type: ignore[method-assign]
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+
+        def _connect_pinned_plain() -> None:
+            conn.sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+
+        conn.connect = _connect_pinned_plain  # type: ignore[method-assign]
+    try:
+        conn.request(method, path, headers=headers)
+        resp = conn.getresponse()
+        try:
+            if method == "GET":
+                resp.read(128)
+            return int(resp.status)
+        finally:
+            resp.close()
+    finally:
+        conn.close()
 
 
 def check_target_reachability(url: str, timeout: float = 4.0) -> dict[str, Any]:
-    """Check whether a redirect destination URL is reachable over HTTP/HTTPS."""
+    """Check whether a redirect destination URL is reachable over HTTP/HTTPS.
+
+    The hostname is resolved and validated immediately before connecting
+    and the connection is pinned to a validated global IP (H1), so a
+    target that rebinds to an internal address is never probed.
+    """
     now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ok_u, err_u = validate_redirect_url(url)
     if not ok_u:
@@ -467,56 +643,62 @@ def check_target_reachability(url: str, timeout: float = 4.0) -> dict[str, Any]:
             "checked_at": now_iso,
         }
 
-    ctx = ssl.create_default_context()
-    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; MeridianHealthProbe/1.0)"}
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
 
-    for method in ("HEAD", "GET"):
-        req = urllib.request.Request(url, method=method, headers=headers)
-        t0 = time.monotonic()
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                if method == "GET":
-                    resp.read(128)
-                elapsed = int((time.monotonic() - t0) * 1000)
-                code = int(getattr(resp, "status", 200))
-                return {
-                    "reachable": code < 500,
-                    "status_code": code,
-                    "latency_ms": elapsed,
-                    "error": "" if code < 500 else f"HTTP {code}",
-                    "checked_at": now_iso,
-                }
-        except urllib.error.HTTPError as exc:
-            elapsed = int((time.monotonic() - t0) * 1000)
-            if exc.code in (301, 302, 303, 307, 308):
-                return {
-                    "reachable": True,
-                    "status_code": exc.code,
-                    "latency_ms": elapsed,
-                    "error": "",
-                    "checked_at": now_iso,
-                }
-            if method == "HEAD" and exc.code in (403, 405, 501):
-                continue
-            reachable = exc.code < 500
-            return {
-                "reachable": reachable,
-                "status_code": exc.code,
-                "latency_ms": elapsed,
-                "error": "" if reachable else f"HTTP {exc.code}",
-                "checked_at": now_iso,
-            }
-        except Exception as exc:  # noqa: BLE001
-            elapsed = int((time.monotonic() - t0) * 1000)
+    # Probe-time resolution + validation (independent of validation-time).
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        pinned_ips = [host]
+    else:
+        ok_r, pinned_ips, err_r = resolve_public_host(host, port)
+        if not ok_r:
             return {
                 "reachable": False,
                 "status_code": 0,
-                "latency_ms": elapsed,
-                "error": str(exc),
+                "latency_ms": 0,
+                "error": err_r,
                 "checked_at": now_iso,
             }
-    return {"reachable": False, "status_code": 0, "latency_ms": 0, "error": "Probe failed", "checked_at": now_iso}
+
+    last_error = "Probe failed"
+    for method in ("HEAD", "GET"):
+        for pinned_ip in pinned_ips:
+            t0 = time.monotonic()
+            try:
+                code = _probe_once(scheme, host, port, pinned_ip, path, method, timeout)
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)[:300]
+                continue
+            elapsed = int((time.monotonic() - t0) * 1000)
+            if method == "HEAD" and code in (403, 405, 501):
+                break  # retry with GET
+            reachable = code < 500
+            return {
+                "reachable": reachable,
+                "status_code": code,
+                "latency_ms": elapsed,
+                "error": "" if reachable else f"HTTP {code}",
+                "checked_at": now_iso,
+            }
+        else:
+            continue
+        continue
+    return {
+        "reachable": False,
+        "status_code": 0,
+        "latency_ms": 0,
+        "error": last_error,
+        "checked_at": now_iso,
+    }
 
 
 def evaluate_effective_state(
@@ -569,6 +751,12 @@ def evaluate_effective_state(
 
 def _normalize_path(path: str) -> str:
     p = (path or "/").strip().split("?", 1)[0]
+    # Decode percent-escapes (bounded, twice) so /%2eenv simulates like Caddy.
+    for _ in range(2):
+        decoded = urllib.parse.unquote(p)
+        if decoded == p:
+            break
+        p = decoded
     if not p.startswith("/"):
         p = "/" + p
     return p
@@ -610,7 +798,7 @@ def simulate_request(
         if not clean_prot or clean_prot == "/":
             continue
         base = clean_prot.rstrip("/")
-        if norm_path == base or norm_path.startswith(base + "/"):
+        if norm_path.lower() == base.lower() or norm_path.lower().startswith(base.lower() + "/"):
             return {
                 "decision": "pass_to_service",
                 "matched_rule": f"protected_route:{clean_prot}",

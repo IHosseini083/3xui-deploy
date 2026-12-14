@@ -32,7 +32,9 @@ Use this skill when modifying `generate_decoy_site`, `_caddy_probe_redirect_bloc
 
 3. **Safe Fallback & Parity**:
    - Always keep Bash (`manage.sh`) and Python (`webpanel/probe.py`) validation, `probe.conf` schema, and simulator rule ordering synchronized.
-   - Never allow loopback, private, link-local, or internal hostnames in `PROBE_REDIRECT_TARGET` or `PROBE_FALLBACK_URL`.
+   - Never allow loopback, private, link-local, CGNAT, or internal hostnames in `PROBE_REDIRECT_TARGET` or `PROBE_FALLBACK_URL`. Reject numeric-IP encodings (octal `0177.0.0.1`, hex, short forms) that resolvers would reinterpret.
+   - SSRF validation is resolve-and-pin: resolve the hostname at validation time and again at probe time, require every resolved address to be global (`ipaddress` `is_global`), then connect directly to a validated IP with Host/SNI preserved, proxy environment variables ignored, and redirects never followed. Validation fails closed when DNS does not resolve. Never fetch a user-supplied URL by hostname.
+   - `generate_caddyfile` validates all 12 parameters at its boundary and fails closed; paths/domains/ports read from the 3X-UI database or `setting` output are validated before use so a crafted `webBasePath` cannot inject Caddyfile directives.
    - Always exclude `127.0.0.1`, `::1`, `PROBE_ALLOW_CIDRS`, and any path overlapping `PANEL_PATH`, `WEBPANEL_PATH`, `SUB_PATH`, `SUB_JSON_PATH`, or `@inbound_*` from probe redirection.
 
 ## Verification

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -15,7 +15,6 @@
       id="toast-container"
       class="toast-container"
       aria-live="polite"
-      aria-atomic="true"
     ></div>
 
     <!-- Confirmation Modal -->
@@ -34,7 +33,7 @@
         <p id="confirm-message" class="muted"></p>
         <ul id="confirm-bullets" class="modal-bullets hidden"></ul>
         <div id="confirm-phrase-wrap" class="field hidden">
-          <span id="confirm-phrase-label">Type phrase to confirm</span>
+          <label id="confirm-phrase-label" for="confirm-phrase-input">Type phrase to confirm</label>
           <input
             id="confirm-phrase-input"
             type="text"
@@ -59,6 +58,7 @@
       id="task-drawer"
       class="task-drawer hidden"
       aria-label="Live Operation Console"
+      role="complementary"
     >
       <div class="task-drawer-header">
         <div class="task-drawer-title-group">
@@ -80,7 +80,7 @@
         </div>
       </div>
       <div class="task-progress-meta">
-        <span id="task-stage" class="muted">Waiting...</span>
+        <span id="task-stage" class="muted" aria-live="polite">Waiting...</span>
         <span id="task-pct" class="mono-num">0%</span>
       </div>
       <progress
@@ -93,6 +93,7 @@
       <pre id="task-output" class="code-box code-drawer"></pre>
       <div class="task-drawer-footer">
         <span id="task-meta" class="muted"></span>
+        <span class="task-note">Jobs run server-side; minimizing does not cancel.</span>
         <button id="task-hide-btn" type="button" class="btn btn-ghost btn-sm">
           Minimize
         </button>
@@ -101,11 +102,25 @@
 
     <!-- Login View -->
     <main id="login-view" class="login-shell">
+      <aside class="login-brand-panel" aria-hidden="true">
+        <div class="brand-mark"><svg class="brand-logo" viewBox="0 0 48 48" aria-hidden="true"><rect class="logo-bg" width="48" height="48" rx="2"/><path class="logo-fg" d="M24 8l12 4.5V22c0 7.6-5.1 14.7-12 18C17.1 36.7 12 29.6 12 22v-9.5L24 8zm-1.6 21.6l8.4-8.4-2.1-2.1-6.3 6.3-2.7-2.7-2.1 2.1 4.8 4.8z"/></svg><span class="brand-text"><span class="brand-name">3xui-deploy</span><span class="brand-sub">Control Plane</span></span></div>
+        <div class="login-brand-copy">
+          <h2>One server.<br />Kept running.</h2>
+          <p>The field manual for your 3x-ui stack: deployment, certificates, domains, decoy routing and backups, operated from a single console.</p>
+          <ul class="login-feature-list">
+            <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg> TLS &amp; domain management</li>
+            <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg> Decoy &amp; probe protection</li>
+            <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg> One-click deploy &amp; updates</li>
+            <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-7-7v3l5-5-5-5v5z"/></svg> Backups, logs &amp; history</li>
+          </ul>
+        </div>
+        <div class="login-brand-foot"><span>Domain-isolated HTTPS endpoint</span></div>
+      </aside>
+      <div class="login-main">
       <section class="login-card">
         <div class="login-brand">
           <div class="brand-mark">
-            <span class="brand-dot"></span>
-            <span>3xui-deploy</span>
+            <svg class="brand-logo" viewBox="0 0 48 48" aria-hidden="true"><rect class="logo-bg" width="48" height="48" rx="2"/><path class="logo-fg" d="M24 8l12 4.5V22c0 7.6-5.1 14.7-12 18C17.1 36.7 12 29.6 12 22v-9.5L24 8zm-1.6 21.6l8.4-8.4-2.1-2.1-6.3 6.3-2.7-2.7-2.1 2.1 4.8 4.8z"/></svg><span class="brand-text"><span class="brand-name">3xui-deploy</span><span class="brand-sub">Control Plane</span></span>
           </div>
           <button
             id="login-theme-toggle"
@@ -117,10 +132,10 @@
           </button>
         </div>
         <div>
-          <h1>Control Plane Sign In</h1>
+          <h1>Sign in</h1>
           <p class="muted">
-            Manage 3x-ui deployment, SSL certificates, domains, network tuning,
-            and stealth routing from one mobile-ready console.
+            Operator access to deployment, certificates, domains, network
+            tuning and stealth routing for this server.
           </p>
         </div>
         <div id="login-domain-pill" class="pill pill-neutral hidden"></div>
@@ -172,6 +187,7 @@
           <span id="login-version" class="mono-num"></span>
         </p>
       </section>
+      </div>
     </main>
 
     <!-- Main Dashboard App -->
@@ -179,8 +195,7 @@
       <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
         <div class="sidebar-header">
           <div class="brand-mark">
-            <span class="brand-dot"></span>
-            <span>3xui-deploy</span>
+            <svg class="brand-logo" viewBox="0 0 48 48" aria-hidden="true"><rect class="logo-bg" width="48" height="48" rx="2"/><path class="logo-fg" d="M24 8l12 4.5V22c0 7.6-5.1 14.7-12 18C17.1 36.7 12 29.6 12 22v-9.5L24 8zm-1.6 21.6l8.4-8.4-2.1-2.1-6.3 6.3-2.7-2.7-2.1 2.1 4.8 4.8z"/></svg><span class="brand-text"><span class="brand-name">3xui-deploy</span><span class="brand-sub">Control Plane</span></span>
           </div>
           <button
             id="sidebar-close"
@@ -192,10 +207,10 @@
           </button>
         </div>
 
-        <nav class="nav-groups">
+        <nav class="nav-groups" aria-label="Primary">
           <div class="nav-group">
-            <span class="nav-group-label">Monitor</span>
-            <button type="button" class="nav-item active" data-view="overview">
+            <span class="nav-group-label">Main</span>
+            <button type="button" class="nav-item active" data-view="overview" title="Dashboard" aria-label="Dashboard">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"
@@ -206,8 +221,8 @@
           </div>
 
           <div class="nav-group">
-            <span class="nav-group-label">Networking &amp; Security</span>
-            <button type="button" class="nav-item" data-view="certs">
+            <span class="nav-group-label">Network</span>
+            <button type="button" class="nav-item" data-view="certs" title="SSL Certificates" aria-label="SSL Certificates">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"
@@ -215,7 +230,7 @@
               </svg>
               <span>SSL Certificates</span>
             </button>
-            <button type="button" class="nav-item" data-view="network">
+            <button type="button" class="nav-item" data-view="network" title="Domains &amp; Network" aria-label="Domains &amp; Network">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm6.93 6h-2.95c-.32-1.25-.78-2.45-1.38-3.56 1.84.63 3.37 1.91 4.33 3.56zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2s.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38 3.56-1.84-.63-3.37-1.9-4.33-3.56zm2.95-8H5.08c.96-1.66 2.49-2.93 4.33-3.56C8.81 5.55 8.35 6.75 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zM14.34 14H9.66c-.09-.66-.16-1.32-.16-2s.07-1.35.16-2h4.68c.09.65.16 1.32.16 2s-.07 1.34-.16 2zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95c-.96 1.65-2.49 2.93-4.33 3.56zM16.36 14c.08-.66.14-1.32.14-2s-.06-1.34-.14-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38z"
@@ -223,7 +238,7 @@
               </svg>
               <span>Domains &amp; Network</span>
             </button>
-            <button type="button" class="nav-item" data-view="probe">
+            <button type="button" class="nav-item" data-view="probe" title="Decoy &amp; Stealth" aria-label="Decoy &amp; Stealth">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"
@@ -231,7 +246,7 @@
               </svg>
               <span>Decoy &amp; Stealth</span>
             </button>
-            <button type="button" class="nav-item" data-view="inbounds">
+            <button type="button" class="nav-item" data-view="inbounds" title="Inbounds &amp; Audit" aria-label="Inbounds &amp; Audit">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"
@@ -242,8 +257,8 @@
           </div>
 
           <div class="nav-group">
-            <span class="nav-group-label">Operations</span>
-            <button type="button" class="nav-item" data-view="deploy">
+            <span class="nav-group-label">Ops</span>
+            <button type="button" class="nav-item" data-view="deploy" title="Deploy &amp; Updates" aria-label="Deploy &amp; Updates">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"
@@ -251,7 +266,7 @@
               </svg>
               <span>Deploy &amp; Updates</span>
             </button>
-            <button type="button" class="nav-item" data-view="operations">
+            <button type="button" class="nav-item" data-view="operations" title="Backups, Logs &amp; History" aria-label="Backups, Logs &amp; History">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"
@@ -263,7 +278,7 @@
 
           <div class="nav-group">
             <span class="nav-group-label">Access</span>
-            <button type="button" class="nav-item" data-view="settings">
+            <button type="button" class="nav-item" data-view="settings" title="Settings &amp; Access" aria-label="Settings &amp; Access">
               <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"
@@ -275,9 +290,12 @@
         </nav>
 
         <div class="sidebar-footer">
-          <div class="sidebar-user">
-            <span class="muted">Operator</span>
-            <strong id="sidebar-username">admin</strong>
+          <div class="operator-card">
+            <span id="operator-avatar" class="operator-avatar" aria-hidden="true">A</span>
+            <span class="operator-meta">
+              <span class="muted">Operator</span>
+              <strong id="sidebar-username">admin</strong>
+            </span>
           </div>
           <div class="sidebar-version-row">
             <span class="muted">Version</span>
@@ -288,9 +306,12 @@
           <button
             id="logout-btn"
             type="button"
+            title="Sign Out"
+            aria-label="Sign Out"
             class="btn btn-ghost btn-sm btn-full"
           >
-            Sign Out
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4V5z"/></svg>
+            <span class="btn-label">Sign Out</span>
           </button>
         </div>
       </aside>
@@ -305,6 +326,8 @@
               type="button"
               class="icon-btn mobile-only"
               aria-label="Open menu"
+              aria-expanded="false"
+              aria-controls="sidebar"
             >
               &#9776;
             </button>
@@ -315,37 +338,127 @@
               >
             </div>
           </div>
+          <button
+            id="topbar-search"
+            type="button"
+            class="topbar-search"
+            aria-haspopup="dialog"
+            aria-label="Search sections and actions"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+            <span class="topbar-search-label">Search sections, settings, actions...</span>
+            <kbd>Ctrl K</kbd>
+          </button>
           <div class="topbar-right">
             <button
               id="activity-pill"
               type="button"
               class="pill pill-neutral activity-btn"
               title="Open Live Operation Console"
+              aria-expanded="false"
+              aria-controls="task-drawer"
             >
               <span id="activity-dot" class="activity-dot"></span>
               <span id="activity-label">Console</span>
             </button>
             <span id="topbar-domain" class="pill pill-neutral hide-xs"></span>
+            <span
+              id="data-freshness"
+              class="data-freshness hide-xs"
+              aria-live="polite"
+            ></span>
             <button
               id="theme-toggle"
               type="button"
               class="btn btn-ghost btn-sm"
+              aria-label="Toggle color theme"
             >
-              Light
+              <span aria-hidden="true">&#9684;</span
+              ><span class="topbar-btn-label" id="theme-toggle-label"
+                >Light</span
+              >
             </button>
             <button
               id="refresh-view-btn"
               type="button"
               class="btn btn-ghost btn-sm"
+              aria-label="Refresh current view"
             >
-              Refresh
+              <span aria-hidden="true">&#8635;</span
+              ><span class="topbar-btn-label">Refresh</span>
             </button>
+            <div class="popover-wrap">
+              <button
+                id="alerts-btn"
+                type="button"
+                class="icon-btn bell-btn"
+                aria-label="Alerts"
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="alerts-popover"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+                <span id="alerts-badge" class="bell-badge hidden">0</span>
+              </button>
+              <div id="alerts-popover" class="popover hidden" role="dialog" aria-label="Alerts">
+                <h3>Alerts</h3>
+                <div id="alerts-list"></div>
+              </div>
+            </div>
+            <div class="popover-wrap">
+              <button
+                id="profile-btn"
+                type="button"
+                class="profile-btn"
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="profile-menu"
+              >
+                <span id="profile-avatar" class="operator-avatar" aria-hidden="true">A</span>
+                <span class="profile-meta">
+                  <span id="profile-name" class="profile-name">admin</span>
+                  <span class="profile-role">Operator</span>
+                </span>
+              </button>
+              <div id="profile-menu" class="popover hidden" role="menu" aria-label="Operator menu">
+                <div class="menu-meta">
+                  <span id="profile-menu-domain"></span><br />
+                  <span id="profile-menu-version"></span>
+                </div>
+                <button id="menu-settings-btn" type="button" class="menu-item" role="menuitem">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+                  Settings &amp; Access
+                </button>
+                <button id="menu-theme-btn" type="button" class="menu-item" role="menuitem">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.81.89-3.42 2.26-4.4C12.92 3.04 12.46 3 12 3z"/></svg>
+                  Toggle theme
+                </button>
+                <button id="menu-logout-btn" type="button" class="menu-item" role="menuitem">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4V5z"/></svg>
+                  Sign Out
+                </button>
+              </div>
+            </div>
           </div>
         </header>
 
-        <div class="content-area">
+        <main class="content-area" id="content-area">
+          <div
+            id="view-alert"
+            class="alert alert-warn view-alert hidden"
+            role="alert"
+          >
+            <span id="view-alert-text"></span>
+            <button
+              id="view-alert-retry"
+              type="button"
+              class="btn btn-ghost btn-sm"
+            >
+              Retry
+            </button>
+          </div>
           <!-- View 1: Dashboard -->
-          <section id="view-overview" class="view-section">
+          <section id="view-overview" class="view-section" aria-label="Dashboard">
             <article class="panel hero-panel">
               <div class="hero-main">
                 <div class="hero-badges">
@@ -400,10 +513,15 @@
               </div>
             </article>
 
+            <div
+              id="attention-banner"
+              class="alert alert-warn hidden"
+              role="status"
+            ></div>
             <div class="grid-cards" id="overview-kpis"></div>
 
             <div class="grid-two">
-              <article class="panel stack-md">
+              <article class="panel stack-md panel-fill">
                 <div class="panel-header">
                   <h3>Service Containers</h3>
                   <span id="overview-container-count" class="pill pill-neutral"
@@ -456,7 +574,7 @@
           </section>
 
           <!-- View 2: SSL Certificates -->
-          <section id="view-certs" class="view-section hidden">
+          <section id="view-certs" class="view-section hidden" aria-label="SSL Certificates">
             <article class="panel hero-panel">
               <div class="hero-badges" id="certs-status-pills"></div>
               <div class="btn-row">
@@ -583,7 +701,7 @@
           </section>
 
           <!-- View 3: Domains & Network -->
-          <section id="view-network" class="view-section hidden">
+          <section id="view-network" class="view-section hidden" aria-label="Domains and Network">
             <div class="tab-strip" role="tablist" data-tab-group="network">
               <button
                 type="button"
@@ -810,21 +928,21 @@
                         <span class="muted">Quick bind:</span>
                         <button
                           type="button"
-                          class="chip-btn"
+                          class="btn btn-ghost btn-sm"
                           data-listen-preset="127.0.0.1"
                         >
                           127.0.0.1
                         </button>
                         <button
                           type="button"
-                          class="chip-btn"
+                          class="btn btn-ghost btn-sm"
                           data-listen-preset="::1"
                         >
                           ::1
                         </button>
                         <button
                           type="button"
-                          class="chip-btn"
+                          class="btn btn-ghost btn-sm"
                           data-listen-preset="0.0.0.0"
                         >
                           0.0.0.0
@@ -890,6 +1008,13 @@
                             class="btn btn-ghost btn-sm"
                           >
                             Gen
+                          </button>
+                          <button
+                            id="pc-copy-btn"
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                          >
+                            Copy
                           </button>
                         </div>
                       </label>
@@ -1001,7 +1126,7 @@
                   </div>
                   <form id="dns-check-form" class="inline-form">
                     <input
-                      id="dns-check-domain"
+                      id="dns-check-domain" aria-label="Domain to check"
                       type="text"
                       placeholder="panel.example.com"
                       required
@@ -1059,14 +1184,14 @@
                   </div>
                   <form id="firewall-port-form" class="inline-form">
                     <input
-                      id="fw-port"
+                      id="fw-port" aria-label="Firewall port"
                       type="number"
                       min="1"
                       max="65535"
                       placeholder="Port"
                       required
                     />
-                    <select id="fw-proto">
+                    <select id="fw-proto" aria-label="Firewall protocol">
                       <option value="tcp">TCP</option>
                       <option value="udp">UDP</option>
                       <option value="both">TCP + UDP</option>
@@ -1093,7 +1218,7 @@
           </section>
 
           <!-- View 4: Decoy & Stealth -->
-          <section id="view-probe" class="view-section hidden">
+          <section id="view-probe" class="view-section hidden" aria-label="Decoy and Stealth">
             <div class="tab-strip" role="tablist" data-tab-group="probe">
               <button
                 type="button"
@@ -1168,21 +1293,21 @@
                       <span class="muted">Quick presets:</span>
                       <button
                         type="button"
-                        class="chip-btn"
+                        class="btn btn-ghost btn-sm"
                         data-preset="https://www.cloudflare.com"
                       >
                         www.cloudflare.com
                       </button>
                       <button
                         type="button"
-                        class="chip-btn"
+                        class="btn btn-ghost btn-sm"
                         data-preset="https://www.speedtest.net"
                       >
                         www.speedtest.net
                       </button>
                       <button
                         type="button"
-                        class="chip-btn"
+                        class="btn btn-ghost btn-sm"
                         data-preset="https://nginx.org"
                       >
                         nginx.org
@@ -1377,19 +1502,19 @@
                     </button>
                     <button
                       type="button"
-                      class="chip-btn"
+                      class="btn btn-ghost btn-sm"
                       id="sim-preset-browser"
                     >
                       Browser
                     </button>
                     <button
                       type="button"
-                      class="chip-btn"
+                      class="btn btn-ghost btn-sm"
                       id="sim-preset-scanner"
                     >
                       Scanner
                     </button>
-                    <button type="button" class="chip-btn" id="sim-preset-env">
+                    <button type="button" class="btn btn-ghost btn-sm" id="sim-preset-env">
                       /.env Probe
                     </button>
                   </div>
@@ -1439,8 +1564,9 @@
                     <textarea
                       id="decoy-custom-html"
                       rows="4"
-                      placeholder="Leave blank to use built-in multi-page responsive decoy site..."
+                      placeholder="Leave blank for the built-in template (existing custom HTML is kept unless you confirm replacing it)"
                     ></textarea>
+                    <span id="decoy-custom-note" class="muted"></span>
                   </label>
                   <button type="submit" class="btn btn-primary">
                     Apply Decoy Website
@@ -1451,7 +1577,7 @@
           </section>
 
           <!-- View 5: Inbounds & Audit -->
-          <section id="view-inbounds" class="view-section hidden">
+          <section id="view-inbounds" class="view-section hidden" aria-label="Inbounds and Audit">
             <article class="panel stack-md">
               <div class="panel-header">
                 <h3>Xray Inbounds &amp; Protocol Listeners</h3>
@@ -1513,7 +1639,7 @@
           </section>
 
           <!-- View 6: Deploy & Updates -->
-          <section id="view-deploy" class="view-section hidden">
+          <section id="view-deploy" class="view-section hidden" aria-label="Deploy and Updates">
             <div class="grid-two">
               <article class="panel stack-md">
                 <div class="panel-header">
@@ -1577,7 +1703,7 @@
                   <form id="self-update-form" class="stack-sm">
                     <div class="inline-form">
                       <input
-                        id="self-update-target"
+                        id="self-update-target" aria-label="Self-update target version"
                         type="text"
                         placeholder="latest release (or v2.x.y / main)"
                       />
@@ -1611,7 +1737,7 @@
                 <div id="compat-summary" class="kv-list"></div>
                 <form id="compat-test-form" class="inline-form">
                   <input
-                    id="compat-test-tag"
+                    id="compat-test-tag" aria-label="Compatibility test version tag"
                     type="text"
                     placeholder="e.g. v3.2.0 or v2.6.0"
                     required
@@ -1656,7 +1782,7 @@
           </section>
 
           <!-- View 7: Backups, Logs & History -->
-          <section id="view-operations" class="view-section hidden">
+          <section id="view-operations" class="view-section hidden" aria-label="Backups, Logs and History">
             <div class="tab-strip" role="tablist" data-tab-group="operations">
               <button
                 type="button"
@@ -1686,7 +1812,7 @@
 
             <div class="tab-panel" data-tab-panel="operations:backups">
               <div class="grid-two">
-                <article class="panel stack-md">
+                <article class="panel stack-md panel-fill">
                   <div class="panel-header">
                     <h3>Backup Archives</h3>
                     <button
@@ -1809,7 +1935,8 @@
                 <div class="panel-header">
                   <h3>Diagnostics &amp; Service Logs</h3>
                   <div class="btn-row">
-                    <select id="log-source">
+                    <select id="log-source"
+                      aria-label="Log source">
                       <option value="deploy">3xui-deploy Log</option>
                       <option value="audit">WebPanel Audit</option>
                       <option value="xui">3X-UI Container</option>
@@ -1817,7 +1944,8 @@
                       <option value="postgres">PostgreSQL Container</option>
                       <option value="backup">Backup Cron Log</option>
                     </select>
-                    <select id="log-level">
+                    <select id="log-level"
+                      aria-label="Log level">
                       <option value="ALL">All Levels</option>
                       <option value="INFO">INFO</option>
                       <option value="OK">OK</option>
@@ -1828,6 +1956,7 @@
                     </select>
                     <input
                       id="log-query"
+                      aria-label="Log filter keyword"
                       type="text"
                       placeholder="Filter keyword..."
                     />
@@ -1869,7 +1998,7 @@
           </section>
 
           <!-- View 8: Settings & Access -->
-          <section id="view-settings" class="view-section hidden">
+          <section id="view-settings" class="view-section hidden" aria-label="Settings and Access">
             <div class="grid-two">
               <article class="panel stack-md">
                 <div class="panel-header">
@@ -1931,7 +2060,7 @@
                 <div id="settings-summary" class="kv-list"></div>
               </article>
 
-              <article class="panel stack-md">
+              <article class="panel stack-md panel-fill">
                 <div class="panel-header">
                   <h3>Active Admin Sessions</h3>
                   <button
@@ -1946,9 +2075,9 @@
               </article>
             </div>
           </section>
-        </div>
+        </main>
 
-        <!-- Mobile Bottom Navigation Bar (< 1024px) -->
+        <!-- Mobile Bottom Navigation Bar (< 900px) -->
         <nav
           id="mobile-bottom-nav"
           class="mobile-bottom-nav"
@@ -1966,13 +2095,13 @@
             </svg>
             <span>Dashboard</span>
           </button>
-          <button type="button" class="bottom-nav-btn" data-view="certs">
+          <button type="button" class="bottom-nav-btn" data-view="deploy">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path
-                d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"
+                d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"
               />
             </svg>
-            <span>Certs</span>
+            <span>Deploy</span>
           </button>
           <button type="button" class="bottom-nav-btn" data-view="network">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1990,13 +2119,32 @@
             </svg>
             <span>Ops</span>
           </button>
-          <button type="button" class="bottom-nav-btn" id="mobile-more-btn">
+          <button type="button" class="bottom-nav-btn" id="mobile-more-btn" aria-expanded="false" aria-controls="sidebar">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z" />
             </svg>
             <span>Menu</span>
           </button>
         </nav>
+      </div>
+    </div>
+
+        <!-- Command Palette -->
+    <div id="palette-backdrop" class="palette-backdrop hidden">
+      <div class="palette-card" role="dialog" aria-modal="true" aria-label="Search sections and actions">
+        <div class="palette-search-row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+          <input
+            id="palette-input"
+            class="palette-input"
+            type="text"
+            placeholder="Jump to a section or action..."
+            autocomplete="off"
+            aria-label="Search sections and actions"
+          />
+          <kbd>Esc</kbd>
+        </div>
+        <div id="palette-results" class="palette-results" role="listbox" aria-label="Results"></div>
       </div>
     </div>
 

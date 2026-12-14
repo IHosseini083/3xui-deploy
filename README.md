@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/IHosseini083/3xui-deploy)](https://github.com/IHosseini083/3xui-deploy/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A zero-dependency Bash TUI & CLI manager for deploying, hardening, monitoring, and maintaining the [mhsanaei/3x-ui](https://github.com/mhsanaei/3x-ui) Xray panel via Docker Compose — **locally on a VPS or remotely from your workstation over multiplexed SSH**.
+A zero-dependency Bash TUI & CLI manager for deploying, hardening, monitoring, and maintaining the [mhsanaei/3x-ui](https://github.com/mhsanaei/3x-ui) Xray panel via Docker Compose: **locally on a VPS or remotely from your workstation over multiplexed SSH**.
 
 ---
 
@@ -15,13 +15,21 @@ A zero-dependency Bash TUI & CLI manager for deploying, hardening, monitoring, a
 - **Immediate Panel Hardening, Verification & Settings**: Guided post-deploy hardening (stdin credential passing, password strength policy, 60-minute `sessionMaxAge`) plus a settings menu to change the port, listening IP (`webListen`), `webBasePath`, subscription domain/listen IP/URIs, `webDomain`, session timeout, admin credentials, and reset 2FA. Automatically verifies that the 3X-UI Web UI and subscription endpoints actually respond.
 - **Forward Compatibility, Diagnostics & Auto-Rollback (`compat`)**: Probes `3xui_app` binary paths, DB schemas (`settings` / `inbounds`), and `setting` CLI flags before applying changes; explicitly blocks unsupported releases unless `--force-compat` is passed; pulls and runs read-only preflight container checks before touching `compose.yaml`; logs staged operations (`INFO`, `WARN`, `ERROR`, `CRITICAL`) with secret redaction to `logs/3xui-deploy.log`; and automatically rolls back failed updates or Caddy reloads.
 - **Caddy Reverse Proxy, Legitimate Multi-Page Decoy & Probe Redirection**: Deploy a hardened containerized Caddy v2 reverse proxy (`3xui_caddy` with `cap_drop: ALL` + `no-new-privileges`, admin API isolated to `unix//config/admin.sock`), automatic HTTPS (including custom ports like `8443` when port `443` is occupied by Xray Reality), loopback-locked panel & subscription servers (`127.0.0.1`), a multi-page responsive decoy website (`Meridian Cloud Systems` / `Northstar Digital Studio` / `Atlas Engineering Docs`) on `/`, configurable probe/scanner redirection (e.g., `https://www.cloudflare.com`, `https://www.speedtest.net`) with automatic safe fallback when targets are unreachable, and support for either a **dedicated subscription domain** (`sub.example.com`) or shared path (`/sub/`, `/json/`).
-- **Standalone Web Management Panel (`/deploy/`)**: Automatically enabled when a domain is configured for the main panel and served exclusively over HTTPS on that domain at `/deploy/` (never modifying 3X-UI routes or exposing on subscription domains). Built with zero-dependency Python 3 stdlib + a mobile-first responsive UI featuring scrypt authentication, CSRF/Origin checks, session & idle timeout management, live SSE operation progress console & persistent history, full SSL/TLS certificate management (issue, renew, apply, revoke), domain/DNS/listen-IP/BBR/firewall controls, compatibility & deployment operations, probe-redirection manager + live simulator, decoy theme designer, backup/restore/cron automation, audit runner, and multi-source log viewer.
+- **Standalone Web Management Panel (`/deploy/`)**: Automatically enabled when a domain is configured for the main panel and served exclusively over HTTPS on that domain at `/deploy/` (never modifying 3X-UI routes or exposing on subscription domains). Zero-dependency Python 3.9+ stdlib backend with a vanilla frontend in a "field manual / signal schematic" design system: cool paper with subtle grain, ink-black editorial serif headlines, numbered index navigation (01-08), ruled ledger sections instead of shadowed cards, one vermilion signal accent, and a carbon-copy dark theme (follows the OS preference by default, toggle persists). Includes a Ctrl+K command palette (section jump plus real actions), an alerts bell fed by live health/certificate state, an operator profile menu, versioned scrypt authentication with per-IP/per-account/global login budgets, strict Origin + CSRF + `application/json` checks, session & idle timeout management, live SSE operation progress console & persistent history, full SSL/TLS certificate management (issue, renew, apply, revoke), domain/DNS/listen-IP/BBR/firewall controls, compatibility & deployment operations, probe-redirection manager + live simulator, decoy theme designer, backup/restore/cron automation, audit runner, and multi-source log viewer. Fully responsive from 360px phones to large desktops.
 - **Security Audit (`audit`)**: Built-in compliance & configuration audit verifying default credentials, 2FA, session timeouts, TLS/loopback isolation, subscription domain consistency, 3X-UI compatibility status, WebPanel isolation & permissions, probe-redirect config validity, Caddy socket/header hardening, secret file permissions, Fail2ban, and firewall status.
 - **Multi-Protocol Inbounds & Routing**: Inspect SQLite/PostgreSQL Xray inbounds (`list`), verify live TCP/UDP sockets & port conflicts (`verify`), automatically expose loopback `ws`/`httpupgrade`/`xhttp`/`splithttp`/`grpc` inbounds behind Caddy HTTPS (`sync-proxy`), and sync exact TCP/UDP/both firewall rules for enabled public inbounds (`sync-fw`).
 - **TLS Certificate Lifecycle**: Issue Let's Encrypt standalone certificates (with automatic `/etc/letsencrypt/renewal-hooks/deploy/` sync & container restart), renew/sync all certs, or generate 10-year ECDSA P-256 self-signed certs with SANs.
-- **Online Backups, Upload Restore & Cron**: Consistent SQLite `.backup` and PostgreSQL `pg_dump`, pre-restore safety snapshots, local-to-remote archive upload restores, archive pruning, and daily automated cron backups.
+- **Online Backups, Upload Restore & Cron**: Consistent SQLite `.backup` and PostgreSQL `pg_dump` with verified archives (a failed dump fails the backup and keeps nothing), pre-restore safety snapshots that abort the restore if they fail, restored `compose.yaml` screening for host-level access (privileged mode, host namespaces, dangerous bind mounts, `docker.sock`) with explicit confirmation, tar-slip/symlink rejection, local-to-remote archive upload restores, archive pruning, and daily automated cron backups.
 - **VPS Diagnostics & Network Tuning**: Single-trip health dashboard (CPU/RAM/Swap/Disk, BBR state, container stats, Fail2ban, cert expiry alerts), one-click TCP BBR + socket buffer sysctl tuning, UFW/Firewalld helper, and Xray GeoIP/GeoSite updaters (`Loyalsoldier`, `Iran`, `Russia`).
-- **Full CLI Automation**: Every major action can run headlessly via CLI flags for scripting and cron workflows.
+- **Full CLI Automation**: Every major action can run headlessly via CLI flags for scripting and cron workflows. Headless deploy fails closed (non-zero exit) if panel verification fails or default `admin / admin` credentials remain, and mutating local operations are serialized with an `flock` operation lock.
+
+---
+
+## Requirements
+
+- **VPS**: a Linux host with root or sudo access. Docker Engine and the Compose plugin are installed automatically if missing (apt/dnf/apk systems; other distributions need Docker preinstalled). Python 3.9+ is required only for the standalone WebPanel and is installed automatically where the package manager is supported; the WebPanel runs under systemd when available, with a nohup fallback otherwise.
+- **Workstation (remote mode)**: Bash and an SSH client. No clone or local install is required.
+- No other runtime dependencies: `manage.sh` uses standard Bash/POSIX utilities, the WebPanel uses the Python standard library only, and the frontend ships no CDN assets or webfonts.
 
 ---
 
@@ -133,15 +141,15 @@ manage.sh [OPTIONS] [COMMAND] [ARGS]
 `3xui-deploy` follows [Semantic Versioning](https://semver.org/) tracked consistently across `VERSION`, `manage.sh` (`DEPLOY_VERSION`), `webpanel/__init__.py` (`__version__`), and `CHANGELOG.md`.
 
 - Check for updates cleanly from CLI or WebPanel: `./manage.sh version --check` or `./manage.sh self-update --check`.
-- Upgrade to the latest GitHub Release (with automatic `SHA256SUMS.txt` verification and WebPanel file synchronization): `./manage.sh self-update` (or pin a specific release/branch via `./manage.sh self-update v2.0.0` or `./manage.sh self-update main`).
+- Upgrade to the latest GitHub Release: `./manage.sh self-update` (or pin a specific release/branch via `./manage.sh self-update v2.0.0` or `./manage.sh self-update main`). Release updates require `SHA256SUMS.txt` verification (missing sums abort unless `--force` is given), the downloaded version must match the requested ref, and all targets plus the WebPanel tree roll back if any step fails.
 - Maintainer release flow: update `VERSION`, `DEPLOY_VERSION` in `manage.sh`, `__version__` in `webpanel/__init__.py`, and `CHANGELOG.md`, then push tag `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`) to trigger [release.yml](.github/workflows/release.yml).
 
 ---
 
 ## Documentation
 
-- [Usage & Feature Guide](docs/USAGE.md) — TUI controls, remote SSH setup, backups, certs, BBR, firewall, and GeoIP updates
-- [Security & Hardening Guide](docs/SECURITY.md) — Post-install checklist and script security design
+- [Usage & Feature Guide](docs/USAGE.md): TUI controls, remote SSH setup, backups, certs, BBR, firewall, and GeoIP updates
+- [Security & Hardening Guide](docs/SECURITY.md): post-install checklist, security model, and known limitations
 
 ## License
 
