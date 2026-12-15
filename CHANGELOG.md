@@ -4,6 +4,11 @@ All notable changes to `3xui-deploy` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v3.0.2] - 2026-12-15
+
+### Fixed
+- **SSL cert issuance without an email**: issuing a certificate from the WebPanel with the email field left blank failed instantly with `Unknown option: -`. The backend filled the optional email slot with a bare `-` placeholder, which `manage.sh`'s option parser rejected before the command ever ran. The backend now omits blank optional arguments instead of placeholder-filling them (and its manage.sh runner fails closed if any op builder ever produces a bare `-` or empty positional), `certs issue <domain> [email] [none|caddy|panel]` treats a lone apply mode as "no email", and a bare `-` is parsed as a positional value so the legacy placeholder form keeps working.
+
 ## [v3.0.1] - 2026-12-15
 
 ### Fixed

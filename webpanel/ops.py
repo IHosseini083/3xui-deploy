@@ -658,6 +658,21 @@ class DeployOps:
             *args,
         ]
 
+    @staticmethod
+    def _placeholder_arg_error(args: list[str]) -> str | None:
+        # A bare "-" or "" positional is never a valid manage.sh argument:
+        # "-" is rejected by its option parser ("Unknown option: -") and
+        # "" silently shifts positional slots. Optional values must be
+        # omitted by the caller, never placeholder-filled. Fail closed
+        # here so no op builder can reintroduce the cert-issue bug.
+        for arg in args:
+            if arg in ("", "-"):
+                return (
+                    "Internal error: empty placeholder argument would be "
+                    "passed to manage.sh; optional values must be omitted."
+                )
+        return None
+
     def _run_manage(
         self,
         args: list[str],
@@ -665,6 +680,9 @@ class DeployOps:
         stdin_text: str | None = None,
     ) -> tuple[int, str]:
         """Run manage.sh; output is always secret-redacted (H3)."""
+        placeholder_error = self._placeholder_arg_error(args)
+        if placeholder_error:
+            return 2, placeholder_error
         if not os.path.isfile(self.manage_script):
             return 127, f"Manager script not found at {self.manage_script}"
         return self._exec_process(
@@ -679,6 +697,11 @@ class DeployOps:
         stdin_text: str | None = None,
     ) -> tuple[int, str]:
         """Streaming variant; each line is redacted before on_line (H3)."""
+        placeholder_error = self._placeholder_arg_error(args)
+        if placeholder_error:
+            if on_line:
+                on_line(placeholder_error)
+            return 2, placeholder_error
         if not os.path.isfile(self.manage_script):
             msg = f"Manager script not found at {self.manage_script}"
             if on_line:
@@ -1851,7 +1874,13 @@ class DeployOps:
         if clean_mode not in CERT_APPLY_MODES:
             return {"ok": False, "returncode": 2, "error": "Invalid apply_mode (use none, caddy, or panel)."}
 
-        args = ["certs", "issue", clean_dom, clean_email or "-", clean_mode]
+        # Omit the optional email entirely when blank: a "-" placeholder
+        # is rejected by manage.sh's option parser ("Unknown option: -").
+        # certs_cli_dispatch treats a lone apply mode as "no email".
+        args = ["certs", "issue", clean_dom]
+        if clean_email:
+            args.append(clean_email)
+        args.append(clean_mode)
 
         def _exec(emit: Callable[[str], None] | None = None) -> dict[str, Any]:
             with self._op_locked():
@@ -2289,7 +2318,7 @@ class DeployOps:
                 "set-sub",
                 "enable=true",
                 f"mode={mode}",
-                f"domain={dom or 'none'}",
+                f"domain={dom if dom not in ('', 'none', '-') else 'none'}",
                 f"listen={listen_ip or 'all'}",
                 f"port={port}",
                 f"path={path}",
