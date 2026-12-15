@@ -28,7 +28,7 @@ if [[ -z "${PATH:-}" ]]; then
 fi
 
 # ─── Globals & Defaults ─────────────────────────────────────────────────────
-DEPLOY_VERSION="3.0.1"
+DEPLOY_VERSION="3.0.2"
 REPO_SLUG="IHosseini083/3xui-deploy"
 REPO_URL="https://github.com/${REPO_SLUG}"
 REPO_RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"
@@ -5917,7 +5917,16 @@ certs_cli_dispatch() {
     shift || true
     case "$subcmd" in
         list)        cert_list ;;
-        issue)       cert_issue "${1:-}" "${2:-}" "${3:-none}" ;;
+        issue)
+            # certs issue <domain> [email] [none|caddy|panel]
+            # The email is optional: a lone apply mode in the email slot
+            # means "no email" (the WebPanel omits blank optionals
+            # instead of sending a "-" placeholder).
+            case "${2:-}" in
+                none|caddy|panel) cert_issue "${1:-}" "" "$2" ;;
+                *)                cert_issue "${1:-}" "${2:-}" "${3:-none}" ;;
+            esac
+            ;;
         renew)       cert_renew "${1:-}" "${2:-false}" ;;
         revoke)      cert_revoke "${1:-}" "${2:-unspecified}" ;;
         self-signed) cert_self_signed "${1:-}" "${2:-3650}" "${3:-none}" ;;
@@ -11003,6 +11012,18 @@ main() {
             -h|--help)
                 usage
                 exit 0
+                ;;
+            -)
+                # A bare "-" is a positional value (conventionally
+                # stdin/stdout or an explicit "none" placeholder), never
+                # an option. Rejecting it here broke
+                # `certs issue <domain> - <mode>` from the WebPanel.
+                if [[ -z "$cli_cmd" ]]; then
+                    cli_cmd="$1"
+                else
+                    cli_args+=("$1")
+                fi
+                shift
                 ;;
             -*)
                 error "Unknown option: $1"

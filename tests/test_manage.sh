@@ -1177,7 +1177,33 @@ EOF
     INBOUNDS_OVERRIDE=""
 }
 
+test_certs_issue_arg_parsing() {
+    # Regression: `certs issue <domain> - <mode>` (blank email placeholder )
+    # from older WebPanel builds) died in main()'s option parser with
+    # "Unknown option: -", and the current panel omits the email so a
+    # lone apply mode arrives in the email slot. Both forms, plus the
+    # explicit-email form, must reach cert_issue correctly.
+    local out
+    out=$(XUI_SOURCE_ONLY=1 HOME="$HOME" bash -c '
+        source "$1"
+        setup_terminal
+        ensure_local_privileges() { :; }
+        acquire_operation_lock() { :; }
+        cert_issue() { printf "ISSUE domain=%s email=%s mode=%s\n" "${1:-}" "${2:-}" "${3:-}"; }
+        ( main --local --yes --dir "$2" certs issue panel.example.com - caddy )
+        ( main --local --yes --dir "$2" certs issue panel.example.com caddy )
+        ( main --local --yes --dir "$2" certs issue panel.example.com ops@example.com panel )
+        ( main --local --yes --dir "$2" certs issue panel.example.com )
+    ' _ "$REPO_ROOT/manage.sh" "$XUI_INSTALL_DIR" 2>&1)
+    assert_contains "$out" "ISSUE domain=panel.example.com email=- mode=caddy" "bare dash positional reaches cert_issue"
+    assert_contains "$out" "ISSUE domain=panel.example.com email= mode=caddy" "lone apply mode means no email"
+    assert_contains "$out" "ISSUE domain=panel.example.com email=ops@example.com mode=panel" "explicit email preserved"
+    assert_contains "$out" "ISSUE domain=panel.example.com email= mode=none" "domain-only defaults mode none"
+    assert_not_contains "$out" "Unknown option" "no unknown-option rejection"
+}
+
 test_validators
+test_certs_issue_arg_parsing
 test_panel_parsing_and_urls
 test_caddy_and_decoy
 test_compose_generation

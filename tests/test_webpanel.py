@@ -740,7 +740,7 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_version_endpoint_and_self_update(self) -> None:
         st, _, status_txt = self._request("GET", "/api/auth/status", headers={"Host": "panel.example.com"})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(status_txt).get("version"), "3.0.1")
+        self.assertEqual(json.loads(status_txt).get("version"), "3.0.2")
 
         cookie_kv, csrf = self._login_session()
         auth_hdrs = {
@@ -752,16 +752,16 @@ class ServerIntegrationTests(unittest.TestCase):
 
         st, _, ov_txt = self._request("GET", "/api/overview", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.0.1")
+        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.0.2")
 
         st, _, ver_txt = self._request("GET", "/api/version", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ver_txt)["current_version"], "3.0.1")
+        self.assertEqual(json.loads(ver_txt)["current_version"], "3.0.2")
 
         check_out = "\n".join(
             [
-                "DEPLOY_CURRENT_VERSION=3.0.1",
-                "DEPLOY_WEBPANEL_VERSION=3.0.1",
+                "DEPLOY_CURRENT_VERSION=3.0.2",
+                "DEPLOY_WEBPANEL_VERSION=3.0.2",
                 "DEPLOY_LATEST_VERSION=3.1.0",
                 "DEPLOY_LATEST_REF=v3.1.0",
                 "DEPLOY_CHANNEL=release",
@@ -787,7 +787,7 @@ class ServerIntegrationTests(unittest.TestCase):
             "_run_manage_streaming",
             return_value=(
                 0,
-                "UPDATED_FROM=3.0.1\nUPDATED_TO=3.1.0\nUPDATED_REF=v3.1.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
+                "UPDATED_FROM=3.0.2\nUPDATED_TO=3.1.0\nUPDATED_REF=v3.1.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
             ),
         ) as stream_mock:
             with mock.patch.object(self.deploy_ops, "_schedule_webpanel_restart") as restart_mock:
@@ -1029,6 +1029,81 @@ class OpsSecurityTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["returncode"], 2)
         self.assertIn("Invalid subscription mode", res["error"])
+
+    def test_cert_issue_empty_email_omits_placeholder_arg(self) -> None:
+        # Regression: a blank email used to become a bare "-" argv entry,
+        # which manage.sh's option parser rejected ("Unknown option: -"),
+        # so issuing a cert without an email always failed instantly.
+        captured: list[list[str]] = []
+
+        def _fake_run(args, **_kwargs):
+            captured.append(list(args))
+            return 0, "[OK] issued"
+
+        with mock.patch.object(self.ops, "_run_manage", side_effect=_fake_run):
+            res = self.ops.issue_certificate("panel.example.com", email="", apply_mode="caddy")
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured[-1], ["certs", "issue", "panel.example.com", "caddy"])
+
+            res = self.ops.issue_certificate("panel.example.com")
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured[-1], ["certs", "issue", "panel.example.com", "none"])
+
+            res = self.ops.issue_certificate(
+                "panel.example.com", email="ops@example.com", apply_mode="panel"
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(
+                captured[-1],
+                ["certs", "issue", "panel.example.com", "ops@example.com", "panel"],
+            )
+
+    def test_run_manage_rejects_placeholder_args(self) -> None:
+        # Defense in depth: no op builder may ever hand manage.sh a bare
+        # "-" or "" positional; the runner fails closed instead.
+        for bad in (["certs", "issue", "panel.example.com", "-", "none"], ["dns", "check", ""]):
+            rc, out = self.ops._run_manage(bad)
+            self.assertEqual(rc, 2)
+            self.assertIn("placeholder", out)
+            rc, out = self.ops._run_manage_streaming(bad)
+            self.assertEqual(rc, 2)
+            self.assertIn("placeholder", out)
+
+    def test_no_op_argv_contains_placeholder_args(self) -> None:
+        # Sweep: every op with optional inputs, called with those inputs
+        # empty, must build argv free of bare "-"/"" entries.
+        captured: list[list[str]] = []
+
+        def _fake_run(args, **_kwargs):
+            captured.append(list(args))
+            return 0, "[OK]"
+
+        calls = [
+            lambda: self.ops.issue_certificate("panel.example.com", email="", apply_mode="none"),
+            lambda: self.ops.generate_self_signed_cert("panel.example.com"),
+            lambda: self.ops.renew_certificates("", force=False),
+            lambda: self.ops.revoke_certificate("panel.example.com"),
+            lambda: self.ops.apply_certificate("panel.example.com"),
+            lambda: self.ops.run_deploy("sqlite"),
+            lambda: self.ops.run_update(tag=""),
+            lambda: self.ops.run_self_update(target=""),
+            lambda: self.ops.update_proxy_config({"domain": "panel.example.com", "email": ""}),
+            lambda: self.ops.update_panel_settings({"web_domain": "-"}),
+            lambda: self.ops.update_subscription_settings(
+                {"enable": True, "mode": "same", "domain": "-", "listen_ip": ""}
+            ),
+            lambda: self.ops.run_firewall_action("sync"),
+            lambda: self.ops.check_domain_dns("panel.example.com"),
+        ]
+        with mock.patch.object(self.ops, "_run_manage", side_effect=_fake_run), mock.patch.object(
+            self.ops, "_run_manage_streaming", side_effect=_fake_run
+        ):
+            for call in calls:
+                call()
+        self.assertGreaterEqual(len(captured), len(calls))
+        for argv in captured:
+            self.assertNotIn("-", argv, f"placeholder '-' in argv: {argv}")
+            self.assertNotIn("", argv, f"empty arg in argv: {argv}")
 
     def test_job_queue_bounded(self) -> None:
         release = threading.Event()

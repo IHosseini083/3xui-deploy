@@ -141,7 +141,7 @@ manage.sh [OPTIONS] [COMMAND] [ARGS]
 `3xui-deploy` follows [Semantic Versioning](https://semver.org/) tracked consistently across `VERSION`, `manage.sh` (`DEPLOY_VERSION`), `webpanel/__init__.py` (`__version__`), and `CHANGELOG.md`.
 
 - Check for updates cleanly from CLI or WebPanel: `./manage.sh version --check` or `./manage.sh self-update --check`.
-- Upgrade to the latest GitHub Release: `./manage.sh self-update` (or pin a specific release/branch via `./manage.sh self-update v3.0.1` or `./manage.sh self-update main`). Release updates require `SHA256SUMS.txt` verification (missing sums abort unless `--force` is given), the downloaded version must match the requested ref, and all targets plus the WebPanel tree roll back if any step fails.
+- Upgrade to the latest GitHub Release: `./manage.sh self-update` (or pin a specific release/branch via `./manage.sh self-update v3.0.2` or `./manage.sh self-update main`). Release updates require `SHA256SUMS.txt` verification (missing sums abort unless `--force` is given), the downloaded version must match the requested ref, and all targets plus the WebPanel tree roll back if any step fails.
 - Maintainer release flow: update `VERSION`, `DEPLOY_VERSION` in `manage.sh`, `__version__` in `webpanel/__init__.py`, and `CHANGELOG.md`, then push tag `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`) to trigger [release.yml](.github/workflows/release.yml).
 
 ---
