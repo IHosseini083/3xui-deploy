@@ -346,7 +346,7 @@
             aria-label="Search sections and actions"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
-            <span class="topbar-search-label">Search sections, settings, actions...</span>
+            <span class="topbar-search-label">Search sections, actions...</span>
             <kbd>Ctrl K</kbd>
           </button>
           <div class="topbar-right">
@@ -520,8 +520,8 @@
             ></div>
             <div class="grid-cards" id="overview-kpis"></div>
 
-            <div class="grid-two">
-              <article class="panel stack-md panel-fill">
+            <div class="grid-two dashboard-spread">
+              <article class="panel stack-md dash-containers">
                 <div class="panel-header">
                   <h3>Service Containers</h3>
                   <span id="overview-container-count" class="pill pill-neutral"
@@ -531,7 +531,7 @@
                 <div id="overview-containers" class="stack-sm"></div>
               </article>
 
-              <article class="panel stack-md">
+              <article class="panel stack-md dash-endpoints">
                 <div class="panel-header">
                   <h3>Exposed Endpoints &amp; Security</h3>
                   <button
@@ -543,9 +543,11 @@
                   </button>
                 </div>
                 <div id="overview-endpoints" class="kv-list"></div>
-                <hr class="sep" />
-                <div class="panel-header-tight">
-                  <h4 class="subheading">TLS Certificates</h4>
+              </article>
+
+              <article class="panel stack-md dash-certs">
+                <div class="panel-header">
+                  <h3>TLS Certificates</h3>
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost"
