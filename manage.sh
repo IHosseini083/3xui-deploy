@@ -28,7 +28,7 @@ if [[ -z "${PATH:-}" ]]; then
 fi
 
 # ─── Globals & Defaults ─────────────────────────────────────────────────────
-DEPLOY_VERSION="3.0.0"
+DEPLOY_VERSION="3.0.1"
 REPO_SLUG="IHosseini083/3xui-deploy"
 REPO_URL="https://github.com/${REPO_SLUG}"
 REPO_RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"

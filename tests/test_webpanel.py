@@ -740,7 +740,7 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_version_endpoint_and_self_update(self) -> None:
         st, _, status_txt = self._request("GET", "/api/auth/status", headers={"Host": "panel.example.com"})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(status_txt).get("version"), "3.0.0")
+        self.assertEqual(json.loads(status_txt).get("version"), "3.0.1")
 
         cookie_kv, csrf = self._login_session()
         auth_hdrs = {
@@ -752,16 +752,16 @@ class ServerIntegrationTests(unittest.TestCase):
 
         st, _, ov_txt = self._request("GET", "/api/overview", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.0.0")
+        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.0.1")
 
         st, _, ver_txt = self._request("GET", "/api/version", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ver_txt)["current_version"], "3.0.0")
+        self.assertEqual(json.loads(ver_txt)["current_version"], "3.0.1")
 
         check_out = "\n".join(
             [
-                "DEPLOY_CURRENT_VERSION=3.0.0",
-                "DEPLOY_WEBPANEL_VERSION=3.0.0",
+                "DEPLOY_CURRENT_VERSION=3.0.1",
+                "DEPLOY_WEBPANEL_VERSION=3.0.1",
                 "DEPLOY_LATEST_VERSION=3.1.0",
                 "DEPLOY_LATEST_REF=v3.1.0",
                 "DEPLOY_CHANNEL=release",
@@ -787,7 +787,7 @@ class ServerIntegrationTests(unittest.TestCase):
             "_run_manage_streaming",
             return_value=(
                 0,
-                "UPDATED_FROM=3.0.0\nUPDATED_TO=3.1.0\nUPDATED_REF=v3.1.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
+                "UPDATED_FROM=3.0.1\nUPDATED_TO=3.1.0\nUPDATED_REF=v3.1.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
             ),
         ) as stream_mock:
             with mock.patch.object(self.deploy_ops, "_schedule_webpanel_restart") as restart_mock:

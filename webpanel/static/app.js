@@ -886,6 +886,7 @@
   function setSidebarOpen(open, returnFocus) {
     el("sidebar").classList.toggle("open", open);
     el("sidebar-overlay").classList.toggle("hidden", !open);
+    document.body.classList.toggle("scroll-locked", open);
     ["sidebar-open", "mobile-more-btn"].forEach((id) => {
       const btn = el(id);
       if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -990,6 +991,7 @@
 
   function switchView(viewName) {
     if (!VIEW_META[viewName]) viewName = "overview";
+    const changed = state.currentView !== viewName;
     state.currentView = viewName;
     document.querySelectorAll(".nav-item").forEach((btn) => {
       const active = btn.dataset.view === viewName;
@@ -1005,7 +1007,20 @@
     });
     document.querySelectorAll(".view-section").forEach((sec) => {
       sec.classList.toggle("hidden", sec.id !== "view-" + viewName);
+      sec.classList.remove("just-opened");
     });
+    if (changed) {
+      const section = el("view-" + viewName);
+      if (section) {
+        // Force reflow so the staggered rise replays on entry,
+        // then drop the class so data refreshes never replay it.
+        void section.offsetWidth;
+        section.classList.add("just-opened");
+        window.setTimeout(() => section.classList.remove("just-opened"), 800);
+      }
+      const scroller = document.querySelector(".main-column");
+      if (scroller) scroller.scrollTop = 0;
+    }
     const meta = VIEW_META[viewName] || ["Dashboard", ""];
     el("view-title").textContent = meta[0];
     el("view-subtitle").textContent = meta[1];
@@ -1113,7 +1128,7 @@
         label: "Load Average",
         icon: "load",
         value: m.load_avg || "unavailable",
-        sub: (m.cpu_cores || 1) + " CPU core(s) · " + (m.arch || "host") + " · load, not CPU %",
+        sub: (m.cpu_cores || 1) + " CPU cores · " + (m.arch || "host"),
         pct: Math.min(
           100,
           Math.round(((m.load_1m || 0) / (m.cpu_cores || 1)) * 100),
@@ -1609,8 +1624,9 @@
           "2FA / Session Age",
           (panel.two_factor ? "ON" : "OFF") +
             " · " +
-            (panel.session_max_age || "default") +
-            "m",
+            (panel.session_max_age
+              ? panel.session_max_age + "m"
+              : "default"),
         ],
         ["Subscription URI", sub.uri || "(none)"],
         ["Sub JSON URI", sub.json_uri || "(none)"],
@@ -2150,6 +2166,11 @@
     const view = state.currentView;
     const section = el("view-" + view);
     const refreshBtn = el("refresh-view-btn");
+    const focused = document.activeElement;
+    const focusId =
+      focused && section && section.contains(focused) && focused.id
+        ? focused.id
+        : "";
     if (section) {
       section.setAttribute("aria-busy", "true");
       section.classList.add("is-loading");
@@ -2183,6 +2204,10 @@
           break;
       }
       if (seq !== state.loadSeq) return;
+      if (focusId && document.activeElement !== el(focusId)) {
+        const target = el(focusId);
+        if (target && !target.disabled) target.focus({ preventScroll: true });
+      }
       state.lastLoadedAt = new Date();
       const fresh = el("data-freshness");
       if (fresh) {
