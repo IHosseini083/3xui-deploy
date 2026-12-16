@@ -1,7 +1,7 @@
 # WebPanel HTTP API & Operational Bridge Contract
 
 ## General Contract (`webpanel/server.py`)
-- All errors are structured JSON: `{"error": "<message>"}` with a correct status code (400 validation, 401 unauthenticated, 403 Origin/CSRF/host mismatch, 404 unknown route/job, 405 wrong method, 415 non-JSON Content-Type, 429 login budget or job-queue saturation, 503 sync-wait/handler saturation, 500 internal with a generic message). Error text is secret-redacted; failures are never reported as success.
+- All errors are structured JSON: `{"error": "<message>"}` with a correct status code (400 validation or malformed request, 401 unauthenticated, 403 Origin/CSRF/host mismatch, 404 unknown route/job, 405 wrong method, 413 oversized JSON body, 415 non-JSON Content-Type, 429 login budget or job-queue saturation, 503 sync-wait/handler saturation, 500 internal with a generic message). Error text is secret-redacted; failures are never reported as success. Handlers close connections after each response instead of reusing unbounded keep-alive; login rejects non-string credentials with 400.
 - Mutations require `Content-Type: application/json`, a strict `Origin` match (scheme+host+port; required on login, tolerated absent on other mutations only because the CSRF header is still required), and `X-CSRF-Token`.
 - The configured base path (`WEBPANEL_PATH`, default `/deploy/`) is enforced server-side; Caddy's stripped-prefix form is accepted only with the exact `X-Forwarded-Prefix` header from a loopback peer.
 - Unknown enum values are rejected with 400, never silently coerced (for example subscription `mode`, cert `apply_mode`, geo `scope`, firewall `action`, lifecycle `action`, deploy `db_type`).
@@ -24,8 +24,8 @@
 - Persisted history is written atomically (`0600`) to `logs/webpanel-ops-history.json` with secret redaction.
 - Endpoints:
   - `GET /api/jobs?limit=50`: returns recent and active operation history entries
-  - `GET /api/jobs/<id>?since=N`: returns current job state and lines starting from index `N`
-  - `GET /api/jobs/<id>/stream`: Server-Sent Events (`text/event-stream`) emitting `state`, `update`, `done` events and `: keepalive` heartbeats; authentication is re-checked during the stream, so revoking the session terminates it. The async queue is bounded (1 running + up to 4 queued); a full queue returns `429`, queued jobs expire and re-validate their session, and stale queued/running history entries are marked failed on restart.
+  - `GET /api/jobs/<id>?since=N`: returns current job state and lines starting from absolute line offset `N` (`next_index`/`total_lines` are absolute even after the per-job line cap trims old lines)
+  - `GET /api/jobs/<id>/stream`: Server-Sent Events (`text/event-stream`) emitting `state`, `update`, `done` events and `: keepalive` heartbeats; authentication is re-checked during the stream (and refreshes session activity while open), so revoking or expiring the session terminates it. The async queue is bounded (1 running + up to 4 queued); a full queue returns `429`, queued jobs expire and re-validate their session, and stale queued/running history entries are marked failed on restart.
 
 ## Operational Endpoints (`webpanel/ops.py`)
 - `GET /api/overview`: host metrics (CPU, RAM/Swap, disk, network, OS), `3xui_*` containers + live stats, health summary, `version` (`deploy`, `webpanel`, `in_sync`), URLs, TLS certs, probe state
@@ -64,7 +64,7 @@
 - `GET /api/probe` / `PUT /api/probe`: reads or validates & atomically updates `caddy/probe.conf` + triggers `manage.sh proxy sync-caddy`
 - `POST /api/probe/check`: tests explicit `{url}` or refreshes `caddy/probe-state.json`. Targets pass resolve-and-pin SSRF validation: numeric-IP encodings (octal/hex/short forms) and every non-global address (loopback, private, link-local, CGNAT) are rejected, hostnames are resolved at validation and probe time with every address required to be global, and the probe connects to a validated IP (Host/SNI preserved, proxy environment ignored, redirects never followed).
 - `POST /api/probe/simulate`: simulates routing for `{method, path, user_agent, client_ip}`
-- `GET /api/decoy` / `PUT /api/decoy`: reads/updates decoy theme/metadata or custom HTML and applies via `manage.sh proxy decoy-apply`
+- `GET /api/decoy` / `PUT /api/decoy`: reads/updates decoy theme/metadata or custom HTML (the GET returns stored `custom_html` so the editor can preserve it); failed regeneration restores the previous index.html and `probe.conf`
 - `GET /api/inbounds`: runs `manage.sh inbounds list` and returns parsed `rows` + `output`
 - `POST /api/audit`: `{async?}` -> runs `manage.sh audit` and parses `[PASS]` / `[WARN]` / `[FAIL]` items
 - `GET /api/backups`, `POST /api/backups`, `POST /api/backups/restore` (`{name, async?}`), `POST /api/backups/prune` (`{keep}`), `GET /api/backups/cron`, `PUT /api/backups/cron` (`{enabled, hour, keep}`)

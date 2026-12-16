@@ -39,6 +39,8 @@ Use **Target & SSH manager → Install SSH public key & clear saved password** t
 4. **Structured Logging (`logs deploy`)**: Staged operational logs (`INFO`, `OK`, `WARN`, `ERROR`, `CRITICAL`) with automatic secret redaction are written to `$INSTALL_DIR/logs/3xui-deploy.log` (or `~/.3xui-deploy.log`).
 5. **Rollback version**: Displays current vs. backup image tags and restores `compose.yaml.bak`.
 
+Non-interactive redeploy of an existing install requires `--yes`; if `compose up -d` fails during redeploy, the pre-redeploy `compose.yaml`/`.env` are restored and the previous stack is restarted.
+
 Environment overrides:
 - `XUI_INSTALL_DIR` (or `-d, --dir`): default `/opt/3x-ui`
 - `XUI_BACKUP_DIR`: default `/opt/3x-ui-backups`
@@ -83,7 +85,7 @@ Under **Reverse proxy (Caddy)** (`manage.sh proxy`), `manage.sh` runs `caddy:2-a
 When you configure a panel domain via `proxy setup` (or set `webDomain` in Panel Settings and enable proxy), `3xui-deploy` automatically installs and starts the standalone **Web Management Panel** (`3xui-deploy-web.service`):
 
 - **Exclusive Domain & Dedicated Path**: Bound strictly to `127.0.0.1` (`2059`) and reverse-proxied exclusively under the main panel domain (`https://panel.example.com/deploy/`), automatically selecting a non-overlapping path if `/deploy/` collides with existing panel/subscription routes. Never mounted on dedicated subscription domains (`sub.example.com`).
-- **Field-Manual Interface**: A "field manual / signal schematic" design system (cool paper, ink-black editorial serif headlines, numbered index navigation 01-08, ruled ledger sections, one vermilion signal accent) with a carbon-copy dark theme. The theme follows your OS preference by default and the toggle persists. Fully responsive from 360px phones (drawer + ruled bottom navigation, 44px touch targets) to large desktops, with confirmation dialogs (typed confirmation phrases for high-risk actions) and a **Live Operation Console** streaming real-time SSE output with automatic polling fallback.
+- **Field-Manual Interface**: A modernized "field manual / signal schematic" design system (cool paper surfaces, editorial serif headlines, numbered index navigation 01-08, ruled ledger panels, one vermilion signal accent) with a carbon-copy dark theme. One spacing/typography/component token system drives every view, with dismissible status toasts, inline default-credential warnings, and a unified control-height stack. The theme follows your OS preference by default and the toggle persists. Fully responsive from 360px phones (drawer + ruled bottom navigation, 44px touch targets) to large desktops with zero horizontal overflow, with confirmation dialogs (typed confirmation phrases for high-risk actions) and a **Live Operation Console** streaming real-time SSE output with automatic polling fallback.
 - **Command Palette, Alerts & Profile**: Press **Ctrl+K** (or use the topbar search line) to jump to any of the 8 sections or run real actions (refresh, operation console, theme toggle, backup now, sign out). The alerts bell shows live health and certificate-expiry state; the operator profile menu shows the panel domain and version and links to settings, theme, and sign out.
 - **Capabilities**:
   - **Dashboard**: Deployment health status, CPU/RAM/Disk/TCP BBR gauges, live `3xui_*` container stats, copyable URLs, TLS health summary, and recent operations.

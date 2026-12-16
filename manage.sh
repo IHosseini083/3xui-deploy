@@ -28,7 +28,7 @@ if [[ -z "${PATH:-}" ]]; then
 fi
 
 # ─── Globals & Defaults ─────────────────────────────────────────────────────
-DEPLOY_VERSION="3.0.2"
+DEPLOY_VERSION="3.1.0"
 REPO_SLUG="IHosseini083/3xui-deploy"
 REPO_URL="https://github.com/${REPO_SLUG}"
 REPO_RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"
@@ -48,6 +48,8 @@ ALLOW_DEFAULT_CREDS=false
 _OP_LOCK_HELD=false
 _OP_LOCK_FD=""
 _OP_LOCK_FILE=""
+LAST_REDEPLOY_COMPOSE_BAK=""
+LAST_REDEPLOY_ENV_BAK=""
 CURRENT_OP="init"
 CURRENT_STAGE="startup"
 
@@ -213,11 +215,17 @@ _sanitize_log_text() {
     local txt="${1-}"
     txt=$(printf '%s' "$txt" | tr '\r\n\t' '   ')
     printf '%s' "$txt" | sed -E \
-        -e 's/(XUI_DB_DSN=)[^[:space:]'\''"]+/\1[REDACTED]/g' \
-        -e 's/(POSTGRES_PASSWORD=)[^[:space:]'\''"]+/\1[REDACTED]/g' \
-        -e 's/(-password=)[^[:space:]'\''"]+/\1[REDACTED]/g' \
+        -e 's/(XUI_DB_DSN[[:space:]]*[:=][[:space:]]*"?)[^[:space:]"]+/\1[REDACTED]/g' \
+        -e 's/(POSTGRES_PASSWORD[[:space:]]*[:=][[:space:]]*"?)[^[:space:]"]+/\1[REDACTED]/g' \
+        -e 's/(-password[[:space:]]*[:=][[:space:]]*)[^[:space:]'\''"]+/\1[REDACTED]/g' \
         -e 's/(SSH_PASS(_B64)?=)[^[:space:]'\''"]+/\1[REDACTED]/g' \
         -e 's/(SSHPASS=)[^[:space:]'\''"]+/\1[REDACTED]/g' \
+        -e 's#(://[^/[:space:]:@'\''"]+):[^/[:space:]@'\''"]+@#\1:[REDACTED]@#g' \
+        -e 's/(Authorization[[:space:]]*[:=][[:space:]]*)[^\r\n]+/\1[REDACTED]/Ig' \
+        -e 's/((Set-Cookie|Cookie)[[:space:]]*:[[:space:]]*)[^\r\n]+/\1[REDACTED]/Ig' \
+        -e 's/((Bearer|Basic)[[:space:]]+)[A-Za-z0-9._~+/=-]+/\1[REDACTED]/Ig' \
+        -e 's/(3xui_deploy_sid=)[^;[:space:]'\''"]+/\1[REDACTED]/g' \
+        -e 's/((password|passwd|pwd|token|secret|api[_-]?key|csrf[_-]?token|session[_-]?token)[[:space:]]*[:=][[:space:]]*"?)[^[:space:]"]+/\1[REDACTED]/Ig' \
         -e 's/(PG Pass[[:space:]]*:[[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
         -e 's/(Generated password[[:space:]]*:[[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
         -e 's/(WebPanel Auth[[:space:]]*:[[:space:]]*[^[:space:]]+[[:space:]]*\/[[:space:]]*)[^[:space:]]+/\1[REDACTED]/g'
@@ -456,20 +464,39 @@ validate_redirect_url() {
         validate_ipv6 "$host" || return 1
         local hlow
         hlow=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
-        [[ "$hlow" == "::" || "$hlow" == "::1" || "$hlow" == fe80:* || "$hlow" == fc* || "$hlow" == fd* ]] && return 1
+        # Mirror the Python SSRF rules: reject loopback/unspecified/multicast,
+        # link-local, unique-local, documentation, and IPv4-embedded forms.
+        case "$hlow" in
+            "::"|"::1"|"0:0:0:0:0:0:0:0"|"0:0:0:0:0:0:0:1") return 1 ;;
+            fe8*|fe9*|fea*|feb*|fc*|fd*|ff*) return 1 ;;
+            2001:db8:*|2001:db8::*) return 1 ;;
+            *:*.*|*::ffff:*|*::ffff:*) return 1 ;;
+        esac
     else
         host="${authority%%:*}"
-        [[ "$authority" == *:* ]] && port="${authority#*:}"
+        if [[ "$authority" == *:* ]]; then
+            port="${authority#*:}"
+            [[ -z "$port" ]] && return 1
+        fi
         [[ -n "$host" ]] || return 1
         local hlow
         hlow=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
         case "$hlow" in
-            localhost|*.localhost|*.local|*.internal) return 1 ;;
+            localhost|*.localhost|*.local|*.internal|*.home.arpa|*.corp|*.home|*.lan|*.intranet|*.private) return 1 ;;
         esac
         if validate_ipv4 "$host"; then
             _is_private_ipv4 "$host" && return 1
             [[ "$host" == 0.* ]] && return 1
+            # Reject documentation, benchmarking, and reserved ranges.
+            case "$host" in
+                192.0.2.*|198.51.100.*|203.0.113.*|198.18.*|198.19.*|240.*|255.*) return 1 ;;
+            esac
         elif ! validate_domain "$host"; then
+            return 1
+        fi
+        # Numeric inet_aton-style encodings must never be treated as DNS names.
+        local last_label="${hlow##*.}"
+        if [[ "$last_label" =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
             return 1
         fi
     fi
@@ -1166,11 +1193,30 @@ save_config() {
         enc_pass=$(printf '%s' "$SSH_PASS" | base64 | tr -d '\n\r')
     fi
 
+    if [[ -L "$CONFIG_FILE" ]]; then
+        warn "Refusing to write symlinked config file: $CONFIG_FILE"
+        return 1
+    fi
+    local cfg_dir cfg_tmp
+    cfg_dir=$(dirname "$CONFIG_FILE")
+    mkdir -p "$cfg_dir" 2>/dev/null || true
+    cfg_tmp=$(mktemp "$cfg_dir/.3xui-manager.XXXXXX" 2>/dev/null) || cfg_tmp=""
+    if [[ -z "$cfg_tmp" ]]; then
+        warn "Could not create config temp file in $cfg_dir"
+        return 1
+    fi
     (
         umask 077
         printf 'SSH_HOST="%s"\nSSH_PORT="%s"\nSSH_USER="%s"\nSSH_KEY="%s"\nSSH_PASS_B64="%s"\n' \
-            "${SSH_HOST//\"/}" "${SSH_PORT//\"/}" "${SSH_USER//\"/}" "${SSH_KEY//\"/}" "$enc_pass" > "$CONFIG_FILE"
-    )
+            "${SSH_HOST//\"/}" "${SSH_PORT//\"/}" "${SSH_USER//\"/}" "${SSH_KEY//\"/}" "$enc_pass" > "$cfg_tmp"
+    ) || { rm -f "$cfg_tmp"; return 1; }
+    chmod 600 "$cfg_tmp" 2>/dev/null || true
+    if [[ -L "$CONFIG_FILE" ]]; then
+        rm -f "$cfg_tmp"
+        warn "Refusing to write symlinked config file: $CONFIG_FILE"
+        return 1
+    fi
+    mv -f "$cfg_tmp" "$CONFIG_FILE" || { rm -f "$cfg_tmp"; return 1; }
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
     [[ -z "$enc_pass" ]] && _LEGACY_SAVED_PASS=false
     success "Saved connection configuration to $CONFIG_FILE"
@@ -1812,6 +1858,31 @@ load_probe_conf() {
 }
 
 save_probe_conf() {
+    # Fail closed: validate every value before writing probe.conf, mirroring
+    # webpanel/probe.py validation so CLI and WebPanel cannot diverge.
+    case "${DECOY_THEME:-cloud}" in cloud|studio|docs) ;; *) error "Refusing to save invalid decoy theme"; return 1 ;; esac
+    local _txt
+    for _txt in "${DECOY_SITE_NAME:-}" "${DECOY_SITE_TAGLINE:-}"; do
+        [[ -n "$_txt" && ${#_txt} -le 140 ]] || { error "Refusing to save empty/overlong decoy text"; return 1; }
+        has_control_chars "$_txt" && { error "Refusing to save control characters in decoy text"; return 1; }
+        [[ "$_txt" =~ [\<\>\"\'\`\{\}\;] ]] && { error "Refusing to save unsafe characters in decoy text"; return 1; }
+    done
+    [[ -z "${DECOY_CONTACT_EMAIL:-}" ]] || validate_email "$DECOY_CONTACT_EMAIL" || { error "Refusing to save invalid decoy email"; return 1; }
+    case "${PROBE_REDIRECT_ENABLED:-false}" in true|false) ;; *) error "Invalid probe redirect flag"; return 1 ;; esac
+    validate_redirect_url "${PROBE_REDIRECT_TARGET:-}" || { error "Refusing to save invalid probe redirect target"; return 1; }
+    case "${PROBE_REDIRECT_STATUS:-302}" in 301|302|307) ;; *) error "Invalid probe redirect status"; return 1 ;; esac
+    case "${PROBE_FALLBACK_MODE:-decoy}" in decoy|secondary_url|not_found) ;; *) error "Invalid probe fallback mode"; return 1 ;; esac
+    if [[ -n "${PROBE_FALLBACK_URL:-}" ]]; then
+        validate_redirect_url "$PROBE_FALLBACK_URL" || { error "Refusing to save invalid fallback URL"; return 1; }
+    fi
+    validate_uint_range "${PROBE_CHECK_INTERVAL:-60}" 15 3600 || { error "Invalid probe check interval"; return 1; }
+    local _bool_v
+    for _bool_v in PROBE_DETECT_SCANNERS PROBE_DETECT_CRAWLERS PROBE_DETECT_CLI PROBE_DETECT_EMPTY_UA PROBE_DETECT_BAD_METHODS PROBE_DETECT_PATHS; do
+        case "${!_bool_v:-true}" in true|false) ;; *) error "Invalid boolean ${_bool_v}"; return 1 ;; esac
+    done
+    validate_cidr_csv "${PROBE_BLOCK_CIDRS:-}" || { error "Invalid blocked CIDR list"; return 1; }
+    validate_cidr_csv "${PROBE_ALLOW_CIDRS:-}" || { error "Invalid allow CIDR list"; return 1; }
+
     local conf_body
     conf_body=$(cat <<EOF
 DECOY_THEME="${DECOY_THEME}"
@@ -2302,6 +2373,13 @@ _parse_panel_outputs() {
         cert_path=$(printf '%s\n' "$clean_cert" | awk '/^[[:space:]]*cert[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' | tr -d '\r ')
         key_path=$(printf '%s\n' "$clean_cert"  | awk '/^[[:space:]]*key[[:space:]]*:/  {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' | tr -d '\r ')
     fi
+    # Never trust paths read from panel output/DB for file or Caddy use.
+    if [[ -n "$cert_path" && "$cert_path" != /* ]] || has_control_chars "${cert_path:-}"; then
+        cert_path=""
+    fi
+    if [[ -n "$key_path" && "$key_path" != /* ]] || has_control_chars "${key_path:-}"; then
+        key_path=""
+    fi
     if [[ -n "$cert_path" && -n "$key_path" && "$cert_path" != "none" && "$cert_path" != "<nil>" ]]; then
         PANEL_PROTO="https"
     elif printf '%s\n' "$clean_show" | grep -q 'Panel is secure with SSL'; then
@@ -2463,8 +2541,9 @@ _probe_panel_http() {
     if ! run_q "command -v curl" && is_running; then
         curl_bin="docker exec 3xui_app curl"
     fi
-
-    local curl_cmd="$curl_bin -ksSL --proto '=http,https' --max-redirs 5 --max-time 4"
+    # Panel verification is always against local backends; never inherit an
+    # HTTP(S) proxy from the service environment.
+    local curl_cmd="$curl_bin --noproxy '*' -ksSL --proto '=http,https' --max-redirs 5 --max-time 4"
     [[ -n "$resolve_arg" ]] && curl_cmd+=" --resolve $(quote_sh "$resolve_arg")"
     [[ -n "$host_header" ]] && curl_cmd+=" -H $(quote_sh "Host: ${host_header}")"
     curl_cmd+=" -w '\n__HTTP_CODE__:%{http_code}' $(quote_sh "$url")"
@@ -2538,7 +2617,7 @@ verify_panel_loaded() {
         if ! run_q "command -v curl" && is_running; then
             curl_bin="docker exec 3xui_app curl"
         fi
-        if ! run_q "$curl_bin -fsS --proto '=https' --tlsv1.2 --max-time 4 --resolve $(quote_sh "$resolve_entry") $(quote_sh "$proxy_url") >/dev/null"; then
+        if ! run_q "$curl_bin --noproxy '*' -fsS --proto '=https' --tlsv1.2 --max-time 4 --resolve $(quote_sh "$resolve_entry") $(quote_sh "$proxy_url") >/dev/null"; then
             warn "HTTPS certificate on ${PROXY_DOMAIN}:${PROXY_PORT} is not yet publicly trusted (self-signed or ACME issuance pending)."
         fi
         PANEL_LOAD_STATUS="loaded_proxy"
@@ -2605,7 +2684,7 @@ _probe_sub_http() {
         curl_bin="docker exec 3xui_app curl"
     fi
 
-    local curl_cmd="$curl_bin -ksSi --proto '=http,https' --max-time 4"
+    local curl_cmd="$curl_bin --noproxy '*' -ksSi --proto '=http,https' --max-time 4"
     [[ -n "$resolve_arg" ]] && curl_cmd+=" --resolve $(quote_sh "$resolve_arg")"
     [[ -n "$host_header" ]] && curl_cmd+=" -H $(quote_sh "Host: ${host_header}")"
     curl_cmd+=" -w '\n__HTTP_CODE__:%{http_code}' $(quote_sh "$url")"
@@ -4098,7 +4177,12 @@ deploy() {
     if is_deployed; then
         was_deployed=true
         warn "Already deployed at $INSTALL_DIR"
-        confirm "Redeploy (overwrite compose.yaml)?" || return 0
+        if $INTERACTIVE; then
+            confirm "Redeploy (overwrite compose.yaml)?" || return 0
+        elif ! $AUTO_YES; then
+            error "Already deployed at $INSTALL_DIR; pass --yes to redeploy non-interactively."
+            return 1
+        fi
     fi
 
     ensure_docker || { error "Could not install Docker"; return 1; }
@@ -4201,6 +4285,8 @@ deploy() {
     fi
 
     # Back up existing compose.yaml/.env before redeploy overwrites them.
+    LAST_REDEPLOY_COMPOSE_BAK=""
+    LAST_REDEPLOY_ENV_BAK=""
     if $was_deployed; then
         local redeploy_ts cfg_file cfg_bak
         redeploy_ts=$(date +%Y%m%d_%H%M%S)
@@ -4209,6 +4295,10 @@ deploy() {
                 cfg_bak="${cfg_file}.pre-redeploy.${redeploy_ts}.$$.$(generate_random_string 6)"
                 if run "cp -a $(quote_sh "$cfg_file") $(quote_sh "$cfg_bak") && chmod 600 $(quote_sh "$cfg_bak")"; then
                     info "Backed up $cfg_file -> $cfg_bak"
+                    case "$cfg_file" in
+                        */compose.yaml) LAST_REDEPLOY_COMPOSE_BAK="$cfg_bak" ;;
+                        */.env)         LAST_REDEPLOY_ENV_BAK="$cfg_bak" ;;
+                    esac
                 else
                     pg_pass=""
                     error "Failed to back up $cfg_file before redeploy; aborting."
@@ -4220,14 +4310,35 @@ deploy() {
 
     run "mkdir -p $(quote_sh "$INSTALL_DIR/db") $(quote_sh "$INSTALL_DIR/cert") && chmod 700 $(quote_sh "$INSTALL_DIR/db") $(quote_sh "$INSTALL_DIR/cert")" || return 1
 
+    # Remember the pre-redeploy snapshots so a failed redeploy can restore
+    # the previous working configuration instead of leaving a half-applied one.
+    local redeploy_compose_bak="$LAST_REDEPLOY_COMPOSE_BAK" redeploy_env_bak="$LAST_REDEPLOY_ENV_BAK"
+    _restore_redeploy_backup() {
+        if [[ -n "$redeploy_compose_bak" && -f "$redeploy_compose_bak" ]]; then
+            run "cp -a $(quote_sh "$redeploy_compose_bak") $(quote_sh "$INSTALL_DIR/compose.yaml") && chmod 600 $(quote_sh "$INSTALL_DIR/compose.yaml")" >/dev/null 2>&1 || true
+        fi
+        if [[ -n "$redeploy_env_bak" && -f "$redeploy_env_bak" ]]; then
+            run "cp -a $(quote_sh "$redeploy_env_bak") $(quote_sh "$INSTALL_DIR/.env") && chmod 600 $(quote_sh "$INSTALL_DIR/.env")" >/dev/null 2>&1 || true
+        fi
+    }
+
     info "Generating configuration for version $latest_tag..."
-    generate_compose "$db_type" "$latest_tag" "$pg_user" "$pg_pass" "$pg_db" || { pg_pass=""; error "Failed to generate compose.yaml"; return 1; }
+    generate_compose "$db_type" "$latest_tag" "$pg_user" "$pg_pass" "$pg_db" || { pg_pass=""; _restore_redeploy_backup; error "Failed to generate compose.yaml"; return 1; }
 
     info "Pulling images..."
-    compose pull || { pg_pass=""; error "Image pull failed"; return 1; }
+    compose pull || { pg_pass=""; _restore_redeploy_backup; error "Image pull failed"; return 1; }
 
     info "Starting containers..."
-    compose up -d || { pg_pass=""; error "Container start failed"; return 1; }
+    if ! compose up -d; then
+        pg_pass=""
+        if $was_deployed; then
+            _restore_redeploy_backup
+            warn "Container start failed; restored previous compose.yaml/.env"
+            compose up -d >/dev/null 2>&1 || true
+        fi
+        error "Container start failed"
+        return 1
+    fi
 
     if $INTERACTIVE; then
         post_deploy_harden || warn "Post-deploy hardening did not complete."
@@ -5444,6 +5555,7 @@ EOF
 
 apply_panel_cert() {
     local domain="$1" target="${2:-panel}"
+    validate_domain_or_ip "$domain" || { error "Invalid certificate domain/IP: $domain"; return 1; }
     local host_cert="$INSTALL_DIR/cert/$domain/fullchain.pem"
     local host_key="$INSTALL_DIR/cert/$domain/privkey.pem"
     if ! run_q "test -f $(quote_sh "$host_cert") && test -f $(quote_sh "$host_key")"; then
@@ -7887,7 +7999,7 @@ configure_reverse_proxy_cli() {
     local sub_mode="${SUB_MODE:-none}" sub_domain="${SUB_DOMAIN:-}" sub_port="${SUB_PORT_DB:-${SUB_PORT:-2096}}"
     local sub_path="${SUB_PATH_DB:-${SUB_PATH:-/sub/}}" sub_json_path="${SUB_JSON_PATH_DB:-${SUB_JSON_PATH:-/json/}}"
     local use_existing_panel_cert=false use_existing_sub_cert=false
-    if [[ -n "$panel_domain" ]]; then
+    if [[ -n "$panel_domain" ]] && run_q "test -f $(quote_sh "$INSTALL_DIR/caddy/Caddyfile")"; then
         run_q "grep -q $(quote_sh "tls /root/cert/$panel_domain/") $(quote_sh "$INSTALL_DIR/caddy/Caddyfile")" && use_existing_panel_cert=true
     fi
     if [[ -n "$sub_domain" ]]; then
@@ -7913,6 +8025,9 @@ configure_reverse_proxy_cli() {
             *)              error "Unknown proxy configure parameter: $k"; return 1 ;;
         esac
     done
+
+    validate_port "${PANEL_PORT:-2053}" || PANEL_PORT="2053"
+    get_panel_info >/dev/null 2>&1 || true
 
     validate_domain "$panel_domain" || { error "Valid panel domain required (e.g. panel.example.com)"; return 1; }
     validate_port "$https_port" || { error "Invalid HTTPS port: $https_port"; return 1; }
@@ -8046,8 +8161,11 @@ configure_reverse_proxy_cli() {
 
     info "Locking 3X-UI panel to loopback (127.0.0.1) & updating webDomain..."
     run "$(_xui_setting_cmd -listenIP 127.0.0.1)" >/dev/null || true
-    xui_db_set "webListen" "127.0.0.1" || return 1
-    xui_db_set "webDomain" "$panel_domain" || return 1
+    if ! xui_db_set "webListen" "127.0.0.1" || ! xui_db_set "webDomain" "$panel_domain"; then
+        _restore_proxy_snapshot
+        error "Failed to persist panel loopback/domain settings; rolled back"
+        return 1
+    fi
     xui_db_set "webCertFile" "" || true
     xui_db_set "webKeyFile" "" || true
 
@@ -8109,9 +8227,9 @@ _probe_url_health() {
     local url="${1-}"
     validate_redirect_url "$url" || return 1
     local code
-    code=$(run_out "curl -ksSL -o /dev/null -w '%{http_code}' --proto '=http,https' --max-time 4 -I $(quote_sh "$url") 2>/dev/null" || echo "000")
+    code=$(run_out "curl --noproxy '*' -ksS --max-redirs 0 -o /dev/null -w '%{http_code}' --proto '=http,https' --max-time 4 -I $(quote_sh "$url") 2>/dev/null" || echo "000")
     if [[ "$code" == "403" || "$code" == "405" || "$code" == "501" || "$code" == "000" ]]; then
-        code=$(run_out "curl -ksSL -o /dev/null -w '%{http_code}' --proto '=http,https' --max-time 4 $(quote_sh "$url") 2>/dev/null" || echo "000")
+        code=$(run_out "curl --noproxy '*' -ksS --max-redirs 0 -o /dev/null -w '%{http_code}' --proto '=http,https' --max-time 4 $(quote_sh "$url") 2>/dev/null" || echo "000")
     fi
     [[ "$code" =~ ^[1-4][0-9]{2}$ ]]
 }
@@ -8376,9 +8494,21 @@ customize_decoy_site() {
             esac
             local custom_name custom_tag
             read -rp "  Site name [${DECOY_SITE_NAME}]: " custom_name
-            [[ -n "$custom_name" ]] && DECOY_SITE_NAME="$custom_name"
+            if [[ -n "$custom_name" ]]; then
+                if [[ ${#custom_name} -le 80 ]] && ! has_control_chars "$custom_name" && [[ ! "$custom_name" =~ [\<\>\"\'\`\{\}\;] ]]; then
+                    DECOY_SITE_NAME="$custom_name"
+                else
+                    warn "Ignoring invalid site name (max 80 chars, no markup/control characters)."
+                fi
+            fi
             read -rp "  Tagline [${DECOY_SITE_TAGLINE}]: " custom_tag
-            [[ -n "$custom_tag" ]] && DECOY_SITE_TAGLINE="$custom_tag"
+            if [[ -n "$custom_tag" ]]; then
+                if [[ ${#custom_tag} -le 140 ]] && ! has_control_chars "$custom_tag" && [[ ! "$custom_tag" =~ [\<\>\"\'\`\{\}\;] ]]; then
+                    DECOY_SITE_TAGLINE="$custom_tag"
+                else
+                    warn "Ignoring invalid tagline (max 140 chars, no markup/control characters)."
+                fi
+            fi
             save_probe_conf || return 1
             generate_decoy_site true && success "Applied multi-page decoy site theme '${DECOY_THEME}'"
             ;;
@@ -9206,13 +9336,26 @@ sync_inbound_firewall() {
     (( skipped_loopback > 0 )) && echo "    * Skipped  : ${skipped_loopback} loopback inbound(s) served via Caddy"
 
     if confirm "Apply these firewall rules?"; then
-        local r r_port r_proto
+        local r r_port r_proto fw_failures=0
         for r in "${rules_list[@]}"; do
             r_port="${r%%:*}"
             r_proto="${r#*:}"
-            _fw_open_port "$fw" "$r_port" "$r_proto" || true
+            if ! _fw_open_port "$fw" "$r_port" "$r_proto"; then
+                error "Failed to open ${r_port}/${r_proto} via ${fw}"
+                fw_failures=$(( fw_failures + 1 ))
+            fi
         done
-        [[ "$fw" == "firewalld" ]] && run "firewall-cmd --reload >/dev/null" || true
+        # Firewalld needs a reload so permanent rules become active.
+        if [[ "$fw" == "firewalld" ]] && (( fw_failures == 0 )); then
+            run "firewall-cmd --reload >/dev/null" || fw_failures=1
+        fi
+        if [[ "$fw" == "firewalld" ]]; then
+            run "firewall-cmd --reload >/dev/null" || fw_failures=$(( fw_failures + 1 ))
+        fi
+        if (( fw_failures > 0 )); then
+            error "Firewall sync completed with ${fw_failures} failure(s)"
+            return 1
+        fi
         success "Firewall rules applied"
     fi
 }

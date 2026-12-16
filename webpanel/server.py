@@ -422,15 +422,20 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         status = res.get("status")
         if res.get("accepted"):
             self._send_json(202, res)
-        elif status in (429, 503):
-            self._send_json(int(status), res)
+        elif isinstance(status, int) and status in (400, 409, 422, 429, 503):
+            self._send_json(status, res)
         elif res.get("ok"):
             self._send_json(200, res)
         else:
             self._send_json(400, res)
 
     def _send_body_error(self, err: str) -> None:
-        status = 415 if err.startswith("Unsupported Content-Type") else 400
+        if err.startswith("Unsupported Content-Type"):
+            status = 415
+        elif "too large" in err.lower():
+            status = 413
+        else:
+            status = 400
         self._send_json(status, {"error": err})
 
     def _send_text_error(self, status: int, message: str) -> None:
@@ -584,8 +589,9 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             deadline = time.monotonic() + 900  # cap stream lifetime (M4)
             while time.monotonic() < deadline:
                 # Re-validate the session every cycle: a revoked/expired
-                # session must stop receiving job output (M4).
-                if not self.auth_store.validate_session(token, touch=False):
+                # session must stop receiving job output (M4). An open SSE
+                # stream is operator activity, so idle expiry is refreshed.
+                if not self.auth_store.validate_session(token, touch=True):
                     break
                 upd = self.deploy_ops.wait_for_job_update(
                     job_id, cursor, timeout=10.0, actor=actor
@@ -609,6 +615,9 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
     def _dispatch(self, handler: Any) -> None:
         self._response_started = False
         self._actor_ctx_token = None
+        # Do not keep a handler-bound keep-alive connection alive for an
+        # unbounded number of requests; bounded threads must be reusable.
+        self.close_connection = True
         try:
             handler()
         except ops.JobQueueFull as exc:
@@ -628,6 +637,10 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, ValueError):
+                if not self._response_started:
+                    self._send_json(400, {"error": "Invalid request."})
+                return
             try:
                 self.auth_store.audit_log(
                     "internal_error", "system", self._effective_client_ip(), str(exc)
@@ -915,8 +928,13 @@ class DeployRequestHandler(BaseHTTPRequestHandler):
             if not ok_b:
                 self._send_body_error(err_b)
                 return
-            username = str(body.get("username", "")).strip()
-            password = str(body.get("password", ""))
+            raw_user = body.get("username", "")
+            raw_pass = body.get("password", "")
+            if not isinstance(raw_user, str) or not isinstance(raw_pass, str):
+                self._send_json(400, {"error": "Username and password must be strings."})
+                return
+            username = raw_user.strip()
+            password = raw_pass
             ok_a, res = self.auth_store.authenticate(
                 username, password, client_ip, user_agent
             )

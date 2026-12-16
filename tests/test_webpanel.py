@@ -740,7 +740,7 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_version_endpoint_and_self_update(self) -> None:
         st, _, status_txt = self._request("GET", "/api/auth/status", headers={"Host": "panel.example.com"})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(status_txt).get("version"), "3.0.2")
+        self.assertEqual(json.loads(status_txt).get("version"), "3.1.0")
 
         cookie_kv, csrf = self._login_session()
         auth_hdrs = {
@@ -752,21 +752,21 @@ class ServerIntegrationTests(unittest.TestCase):
 
         st, _, ov_txt = self._request("GET", "/api/overview", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.0.2")
+        self.assertEqual(json.loads(ov_txt)["version"]["webpanel"], "3.1.0")
 
         st, _, ver_txt = self._request("GET", "/api/version", headers={"Host": "panel.example.com", "Cookie": cookie_kv})
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(ver_txt)["current_version"], "3.0.2")
+        self.assertEqual(json.loads(ver_txt)["current_version"], "3.1.0")
 
         check_out = "\n".join(
             [
-                "DEPLOY_CURRENT_VERSION=3.0.2",
-                "DEPLOY_WEBPANEL_VERSION=3.0.2",
-                "DEPLOY_LATEST_VERSION=3.1.0",
-                "DEPLOY_LATEST_REF=v3.1.0",
+                "DEPLOY_CURRENT_VERSION=3.1.0",
+                "DEPLOY_WEBPANEL_VERSION=3.1.0",
+                "DEPLOY_LATEST_VERSION=3.2.0",
+                "DEPLOY_LATEST_REF=v3.2.0",
                 "DEPLOY_CHANNEL=release",
                 "DEPLOY_UPDATE_AVAILABLE=true",
-                "DEPLOY_RELEASE_URL=https://github.com/IHosseini083/3xui-deploy/releases/tag/v3.1.0",
+                "DEPLOY_RELEASE_URL=https://github.com/IHosseini083/3xui-deploy/releases/tag/v3.2.0",
             ]
         )
         with mock.patch.object(self.deploy_ops, "_run_manage", return_value=(0, check_out)):
@@ -774,7 +774,7 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertEqual(st, 200)
             chk_data = json.loads(chk_txt)
             self.assertTrue(chk_data["update_available"])
-            self.assertEqual(chk_data["latest_version"], "3.1.0")
+            self.assertEqual(chk_data["latest_version"], "3.2.0")
             self.assertEqual(chk_data["channel"], "release")
 
         # Reject invalid target version ref
@@ -787,7 +787,7 @@ class ServerIntegrationTests(unittest.TestCase):
             "_run_manage_streaming",
             return_value=(
                 0,
-                "UPDATED_FROM=3.0.2\nUPDATED_TO=3.1.0\nUPDATED_REF=v3.1.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
+                "UPDATED_FROM=3.1.0\nUPDATED_TO=3.2.0\nUPDATED_REF=v3.2.0\nWEBPANEL_RESTART_REQUIRED=true\n[OK] Updated",
             ),
         ) as stream_mock:
             with mock.patch.object(self.deploy_ops, "_schedule_webpanel_restart") as restart_mock:
@@ -795,7 +795,7 @@ class ServerIntegrationTests(unittest.TestCase):
                     "POST",
                     "/api/self-update",
                     headers=auth_hdrs,
-                    body={"target": "v3.1.0", "force": True, "async": True},
+                    body={"target": "v3.2.0", "force": True, "async": True},
                 )
                 self.assertEqual(st, 202)
                 job_id = json.loads(upd_txt)["job"]["id"]
@@ -812,9 +812,9 @@ class ServerIntegrationTests(unittest.TestCase):
 
                 self.assertIsNotNone(final_job)
                 self.assertEqual(final_job["status"], "succeeded")
-                self.assertEqual(final_job["meta"].get("updated_to"), "3.1.0")
+                self.assertEqual(final_job["meta"].get("updated_to"), "3.2.0")
                 self.assertTrue(final_job["meta"].get("restart_required"))
-                self.assertEqual(stream_mock.call_args.args[0], ["self-update", "--force", "v3.1.0"])
+                self.assertEqual(stream_mock.call_args.args[0], ["self-update", "--force", "v3.2.0"])
                 restart_mock.assert_called_once()
 
 
@@ -1243,6 +1243,182 @@ class OpsSecurityTests(unittest.TestCase):
         self.assertEqual(loaded["DECOY_THEME"], cfg["DECOY_THEME"])
         self.assertEqual(loaded["DECOY_SITE_NAME"], cfg["DECOY_SITE_NAME"])
 
+
+
+class RegressionHardeningTests(unittest.TestCase):
+    def test_probe_rejects_fragment_and_empty_port(self) -> None:
+        with mock.patch.object(probe.socket, "getaddrinfo", _public_dns):
+            self.assertFalse(probe.validate_redirect_url("https://example.com/#frag")[0])
+            self.assertFalse(probe.validate_redirect_url("https://example.com:/x")[0])
+            self.assertTrue(probe.validate_redirect_url("https://example.com/path")[0])
+
+    def test_probe_update_rejects_nonsense_boolean(self) -> None:
+        ok, _cfg, err = probe.validate_probe_update({"PROBE_REDIRECT_ENABLED": "yes"})
+        self.assertFalse(ok)
+        self.assertIn("Invalid boolean", err)
+        ok, cfg, _ = probe.validate_probe_update({"PROBE_REDIRECT_ENABLED": "false"})
+        self.assertTrue(ok)
+        self.assertFalse(cfg["PROBE_REDIRECT_ENABLED"])
+
+    def test_redaction_covers_yaml_dsn_forms(self) -> None:
+        for text, secret in (
+            ("      XUI_DB_DSN: postgres://u:TopSecret9@127.0.0.1/db", "TopSecret9"),
+            ("XUI_DB_DSN=postgres://u:TopSecret9@127.0.0.1/db", "TopSecret9"),
+            ("POSTGRES_PASSWORD=TopSecret9", "TopSecret9"),
+        ):
+            self.assertNotIn(secret, auth.sanitize_log_text(text))
+
+    def test_failure_map_is_bounded(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = auth.AuthStore(
+            os.path.join(tmp.name, "auth.json"), os.path.join(tmp.name, "audit.log")
+        )
+        with store._lock:
+            now = time.time()
+            for i in range(auth.AuthStore.MAX_FAILURE_KEYS + 200):
+                store._record_failure_locked(f"user{i}", f"10.0.{i // 256}.{i % 256}", now)
+            self.assertLessEqual(len(store._failures), auth.AuthStore.MAX_FAILURE_KEYS)
+            self.assertIn("global", store._failures)
+
+    def test_ops_full_queue_ignores_validation_errors(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ops_inst = ops.DeployOps(tmp.name, os.path.join(tmp.name, "b"), "/bin/false")
+        for bad in (
+            {"enable": True, "mode": "same", "json_enable": "false"},
+            {"enable": True, "mode": "same", "encrypt": "1"},
+        ):
+            res = ops_inst.update_subscription_settings(bad)
+            self.assertFalse(res["ok"])
+            self.assertIn("boolean", res["error"])
+        res = ops_inst.update_proxy_config(
+            {"domain": "panel.example.com", "use_panel_cert": "false"}
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("boolean", res["error"])
+
+    def test_job_cursor_uses_absolute_line_offset(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ops_inst = ops.DeployOps(tmp.name, os.path.join(tmp.name, "b"), "/bin/false")
+        ops_inst.MAX_JOB_LINES = 3
+        release = threading.Event()
+
+        def _runner(emit):
+            for i in range(5):
+                emit(f"line {i}")
+            release.wait(timeout=5)
+            emit("final")
+            return {"ok": True, "returncode": 0, "output": ""}
+
+        job = ops_inst.start_job("t", "T", "admin", _runner)
+        deadline = time.monotonic() + 5
+        snap = None
+        while time.monotonic() < deadline:
+            snap = ops_inst.get_job(job["id"])
+            if snap and snap["total_lines"] >= 5:
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(snap)
+        self.assertGreaterEqual(snap["next_index"], 5)
+        before = snap["next_index"]
+        release.set()
+        deadline = time.monotonic() + 5
+        final = None
+        while time.monotonic() < deadline:
+            final = ops_inst.get_job(job["id"], since=before)
+            if final and final["status"] == "succeeded":
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["status"], "succeeded")
+        self.assertIn("final", final["lines"])
+
+    def test_oversize_json_body_returns_413(self) -> None:
+        os.environ["XUI_TESTING"] = "1"
+        self.addCleanup(lambda: os.environ.pop("XUI_TESTING", None))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        install = os.path.join(tmp.name, "opt")
+        os.makedirs(os.path.join(install, "webpanel"))
+        os.makedirs(os.path.join(install, "caddy"))
+        with open(os.path.join(install, "webpanel", "webpanel.conf"), "w") as fh:
+            fh.write('WEBPANEL_PATH="/deploy/"\nWEBPANEL_DOMAIN="panel.example.com"\n')
+        cfg = server.WebPanelConfig.from_install_dir(install, os.path.join(tmp.name, "b"))
+        store = auth.AuthStore(
+            os.path.join(install, "webpanel", "auth.json"),
+            os.path.join(install, "logs", "audit.log"),
+        )
+        store.set_user_password("admin", "PanelSecretPass!2026")
+        dops = ops.DeployOps(install, os.path.join(tmp.name, "b"), "/nonexistent/manage.sh")
+        httpd = server.DeployHTTPServer(
+            ("127.0.0.1", 0), server.DeployRequestHandler, cfg, store, dops
+        )
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        # Send only the oversized Content-Length header: the server must
+        # reject before reading the body (fail closed).
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            sock.sendall(
+                (
+                    "POST /deploy/api/auth/login HTTP/1.1\r\n"
+                    "Host: panel.example.com\r\n"
+                    "Origin: https://panel.example.com\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {server.MAX_JSON_BODY_BYTES + 10}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+            )
+            head = sock.recv(4096).decode("utf-8", "replace")
+        finally:
+            sock.close()
+        self.assertIn(" 413 ", head.split("\r\n", 1)[0])
+
+    def test_login_rejects_non_string_credentials(self) -> None:
+        os.environ["XUI_TESTING"] = "1"
+        self.addCleanup(lambda: os.environ.pop("XUI_TESTING", None))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        install = os.path.join(tmp.name, "opt")
+        os.makedirs(os.path.join(install, "webpanel"))
+        os.makedirs(os.path.join(install, "caddy"))
+        with open(os.path.join(install, "webpanel", "webpanel.conf"), "w") as fh:
+            fh.write('WEBPANEL_PATH="/deploy/"\nWEBPANEL_DOMAIN="panel.example.com"\n')
+        cfg = server.WebPanelConfig.from_install_dir(install, os.path.join(tmp.name, "b"))
+        store = auth.AuthStore(
+            os.path.join(install, "webpanel", "auth.json"),
+            os.path.join(install, "logs", "audit.log"),
+        )
+        dops = ops.DeployOps(install, os.path.join(tmp.name, "b"), "/nonexistent/manage.sh")
+        httpd = server.DeployHTTPServer(
+            ("127.0.0.1", 0), server.DeployRequestHandler, cfg, store, dops
+        )
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        raw = json.dumps({"username": ["admin"], "password": 123}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/deploy/api/auth/login",
+            body=raw,
+            headers={
+                "Host": "panel.example.com",
+                "Origin": "https://panel.example.com",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(raw)),
+            },
+        )
+        resp = conn.getresponse()
+        txt = resp.read().decode()
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertIn("strings", json.loads(txt)["error"])
 
 
 if __name__ == "__main__":

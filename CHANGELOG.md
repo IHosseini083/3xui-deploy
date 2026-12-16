@@ -4,6 +4,30 @@ All notable changes to `3xui-deploy` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v3.1.0] - 2026-12-16
+
+### Security
+- **SSRF validator parity**: the Bash redirect validator now rejects the same classes as `webpanel/probe.py`: URL fragments, IPv6 documentation/multicast/IPv4-mapped and embedded forms, numeric host encodings (octal/hex/short), empty explicit ports, documentation/benchmarking/reserved IPv4 ranges, and additional internal suffixes. Python additionally rejects fragments and empty explicit ports, and rejects malformed boolean strings in probe updates instead of coercing them to `false`.
+- **Log redaction parity**: `_sanitize_log_text` in `manage.sh` now redacts YAML/colon DSN forms, generic `password=`/`token=`/`secret=`/`api_key=`/`csrf_token=`/`session_token=` assignments, URL userinfo, `Authorization`/`Bearer`/`Basic`, `Cookie`/`Set-Cookie`, and WebPanel session cookies, matching the Python choke point. The Python redactor also covers `XUI_DB_DSN:`/`POSTGRES_PASSWORD:` YAML forms and `-password :` variants.
+- **Bounded auth state**: the failed-login bucket map is capped (`MAX_FAILURE_KEYS`) so rotating IPs/accounts cannot grow memory without limit.
+- **Config & systemd hardening**: `save_config` writes atomically and refuses symlinked targets; the WebPanel systemd unit and loopback-only verification `curl` calls ignore proxy environment variables (`--noproxy '*'`).
+
+### Reliability & Backend Logic
+- **HTTP semantics**: oversized JSON bodies return `413` instead of `400`; login rejects non-string credentials with `400`; requests with invalid URI/header syntax (`ValueError`) return structured `400` JSON instead of `500`; handlers do not keep unbounded keep-alive connections alive; SSE streams now refresh session activity while open.
+- **Job progress integrity**: job line cursors are absolute offsets (`next_index`/`total_lines`), so output stays correct after the per-job line cap trims old lines; history pruning is centralized and only evicts terminal records.
+- **Async subprocess timeouts** no longer block forever if a killed child cannot be reaped; long single lines are capped without corrupting the newline state.
+- **Probe fallback consistency**: when a state transition cannot sync Caddy, `probe-state.json` is reverted so status never claims a fallback that is not live.
+- **Decoy updates**: failed regeneration restores the previous `index.html` along with `probe.conf`; custom HTML is returned by `GET /api/decoy` so the editor can preserve it; `probe.conf` saving validates every field at the CLI boundary (`save_probe_conf`), mirroring the WebPanel validator.
+- **Redeploy rollback**: non-interactive redeploy requires `--yes`; a failed `compose up -d` during redeploy restores the pre-redeploy `compose.yaml`/`.env` and restarts the previous stack. `configure_reverse_proxy_cli` loads panel info before validating and rolls back when persisting loopback/domain settings fails.
+- **Firewall sync**: `inbounds sync-fw` reports failures, exits non-zero when any rule fails, and reloads firewalld once after applying rules.
+- **Smaller fixes**: certificate apply validates its domain/IP argument; panel update parsing rejects non-absolute/control-character cert paths; `/api/overview` metrics add `swap_percent`; `/api/probe` reuses a short-lived protected-path cache.
+
+### UI/UX
+- **Design system modernization**: rewrote `webpanel/static/app.css` on one 4px spacing scale, a single type scale, consistent panel surfaces (bordered ruled panels instead of borderless chapter tops), consistent control heights, restrained radii, one motion system, and refined OKLCH palettes for light and dark themes using `color-mix()` for status borders.
+- **Component consistency**: unified buttons, inputs, selects, switches, pills, alerts, panels, tables, tabs, dialogs, toasts (now click-to-dismiss and `role=status`/`alert`), empty states, and ledgers across every view; added an inline SVG favicon without external assets.
+- **Dashboard clarity**: the KPI strip now reports memory/swap percentage and TCP congestion/BBR state explicitly; Settings & Network surfaces default-credential warnings and BBR status; alerts stay in sync from overview refreshes.
+- **Responsive correctness**: fixed narrow-viewport (360px) overflow in long action labels, tightened 640/480/360 breakpoints, hid non-essential topbar controls on phones, and kept 44px coarse-pointer targets.
+
 ## [v3.0.2] - 2026-12-15
 
 ### Fixed

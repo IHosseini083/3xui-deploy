@@ -39,7 +39,8 @@ USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _SECRET_KEYS = (
     r"password|passwd|pwd|passphrase|token|access[_-]?token|refresh[_-]?token|"
     r"api[_-]?key|secret|client[_-]?secret|csrf(?:[_-]?token)?|"
-    r"session(?:[_-]?token|[_-]?id)?|sid|uuid|private[_-]?key"
+    r"session(?:[_-]?token|[_-]?id)?|sid|uuid|private[_-]?key|dsn|"
+    r"xui[_-]?db[_-]?dsn"
 )
 REDACT_PATTERNS = (
     # PEM private-key blocks (whole block, then a lone header line).
@@ -51,10 +52,10 @@ REDACT_PATTERNS = (
         "[REDACTED PRIVATE KEY]",
     ),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*"), "[REDACTED PRIVATE KEY]"),
-    # Whole-value env assignments whose value must not survive at all.
-    (re.compile(r"(XUI_DB_DSN=)[^\s'\"]+"), r"\1[REDACTED]"),
-    (re.compile(r"(POSTGRES_PASSWORD=)[^\s'\"]+"), r"\1[REDACTED]"),
-    (re.compile(r"(-password=)[^\s'\"]+"), r"\1[REDACTED]"),
+    # Whole-value env/YAML assignments whose value must not survive at all.
+    (re.compile(r"(XUI_DB_DSN\s*[:=]\s*\"?)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(POSTGRES_PASSWORD\s*[:=]\s*\"?)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(-password\s*[:=]\s*)[^\s'\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(SSH_PASS(?:_B64)?=)[^\s'\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(SSHPASS=)[^\s'\"]+"), r"\1[REDACTED]"),
     # URL userinfo, e.g. postgres://user:pass@host/db (bare DSNs included).
@@ -463,6 +464,8 @@ class AuthStore:
             self._sessions.pop(key, None)
 
     # -- rate limiting (M1) --------------------------------------------------
+    MAX_FAILURE_KEYS = 4096
+
     def _prune_failures_locked(self, now: float) -> None:
         for key in list(self._failures):
             recent = [ts for ts in self._failures[key] if now - ts <= self.RATE_WINDOW_SEC]
@@ -470,6 +473,20 @@ class AuthStore:
                 self._failures[key] = recent
             else:
                 del self._failures[key]
+        # Bound the failure map so rotating IPs/accounts cannot grow memory
+        # without limit (evict oldest buckets first, never the global bucket).
+        while len(self._failures) > self.MAX_FAILURE_KEYS:
+            oldest_key = ""
+            oldest_ts = float("inf")
+            for key, stamps in self._failures.items():
+                if key == "global" or not stamps:
+                    continue
+                if stamps[0] < oldest_ts:
+                    oldest_ts = stamps[0]
+                    oldest_key = key
+            if not oldest_key:
+                break
+            self._failures.pop(oldest_key, None)
 
     def _rate_limit_retry_locked(self, username: str, client_ip: str, now: float) -> int:
         """Seconds to wait if any of ip/account/global budgets is exhausted."""
@@ -489,6 +506,8 @@ class AuthStore:
     def _record_failure_locked(self, username: str, client_ip: str, now: float) -> None:
         for key in (f"ip:{client_ip}", f"acct:{(username or '').lower()}", "global"):
             self._failures.setdefault(key, []).append(now)
+        if len(self._failures) > self.MAX_FAILURE_KEYS:
+            self._prune_failures_locked(now)
 
     def _clear_failures_locked(self, username: str, client_ip: str) -> None:
         # Success clears ip+account (not global: other attackers may be active).

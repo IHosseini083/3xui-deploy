@@ -80,9 +80,11 @@
       "toast" +
       (kind === "ok" ? " toast-ok" : kind === "err" ? " toast-err" : "");
     item.textContent = msg;
-    if (kind === "err") item.setAttribute("role", "alert");
+    item.setAttribute("role", kind === "err" ? "alert" : "status");
+    item.title = "Dismiss";
+    item.addEventListener("click", () => item.remove());
     container.appendChild(item);
-    window.setTimeout(() => item.remove(), 4600);
+    window.setTimeout(() => item.remove(), 5200);
   }
 
   function makePill(text, tone) {
@@ -870,6 +872,15 @@
         if (!started) release(null);
         return res;
       }
+      if (res && res.ok === false) {
+        const failMsg =
+          res.error || res.output || cfg.failureMsg || "Operation failed.";
+        release({ status: "failed" });
+        if (cfg.onComplete) cfg.onComplete(res);
+        showToast(String(failMsg), "err");
+        loadActiveView();
+        return res;
+      }
       release({ status: "succeeded" });
       if (cfg.onComplete) cfg.onComplete(res);
       showToast(cfg.successMsg || "Operation completed.", "ok");
@@ -1123,6 +1134,7 @@
 
     const kpiBox = el("overview-kpis");
     clearNode(kpiBox);
+    const bbrOn = String(m.tcp_cc || "").toLowerCase().indexOf("bbr") !== -1;
     const kpiDefs = [
       {
         label: "Load Average",
@@ -1135,15 +1147,21 @@
         ),
       },
       {
-        label: "Memory Usage",
+        label: "Memory & Swap",
         icon: "memory",
         value: m.memory || "unavailable",
         sub:
           (m.mem_percent || 0) +
           "% RAM" +
           (m.swap_total_mb
-            ? " · Swap " + m.swap_used_mb + "/" + m.swap_total_mb + " MiB"
-            : ""),
+            ? " · Swap " +
+              m.swap_used_mb +
+              "/" +
+              m.swap_total_mb +
+              " MiB (" +
+              (m.swap_percent || 0) +
+              "%)"
+            : " · Swap none"),
         pct: m.mem_percent || 0,
       },
       {
@@ -1157,10 +1175,13 @@
         pct: m.disk_percent || 0,
       },
       {
-        label: "Network & TLS",
+        label: "TCP Congestion & TLS",
         icon: "network",
         value: (m.tcp_cc || "unknown") + " / " + (m.qdisc || "unknown"),
         sub:
+          "BBR " +
+          (bbrOn ? "active" : "inactive") +
+          " · " +
           (summary.certs_total || 0) +
           " cert(s) · " +
           (summary.certs_expiring || 0) +
@@ -1302,6 +1323,8 @@
     const recentBox = el("overview-recent-ops");
     clearNode(recentBox);
     const jobs = jobsData.jobs || [];
+    // Keep the alerts bell fed from the same live overview payload.
+    setAlerts(alerts, hs === "degraded" || summary.certs_expired ? "err" : "warn");
     if (jobs.length === 0) {
       recentBox.appendChild(
         makeEmptyState(
@@ -1644,6 +1667,18 @@
     applyToForm("panel-creds-form", () => {
       el("pc-user").value = panel.user || "admin";
     });
+    // Warn clearly when default credentials or missing 2FA are detected.
+    const defaultCredsBox = el("panel-default-creds-alert");
+    if (defaultCredsBox) {
+      if (panel.has_default_creds) {
+        defaultCredsBox.textContent =
+          "Default admin / admin credentials are still active on the 3X-UI panel. Reset them now.";
+        defaultCredsBox.className = "alert alert-error";
+        defaultCredsBox.classList.remove("hidden");
+      } else {
+        defaultCredsBox.classList.add("hidden");
+      }
+    }
 
     const subPill = el("sub-status-pill");
     subPill.textContent = sub.enable ? "Enabled" : "Disabled";
@@ -1674,6 +1709,13 @@
     );
     if (!(nw.nameservers || []).length) {
       resBox.appendChild(makePill("unavailable", "neutral"));
+    }
+    const bbrPill = el("bbr-state-pill");
+    if (bbrPill) {
+      const bbrActive =
+        String(nw.tcp_cc || "").toLowerCase().indexOf("bbr") !== -1;
+      bbrPill.textContent = bbrActive ? "BBR Active" : "BBR Inactive";
+      bbrPill.className = "pill " + (bbrActive ? "pill-ok" : "pill-warn");
     }
     el("net-interfaces-box").textContent =
       (nw.interfaces || []).join("\n") || "No host interface info available.";
@@ -1897,10 +1939,6 @@
     }
     const ov = ovRes.status === "fulfilled" ? ovRes.value : {};
     const data = dataRes.status === "fulfilled" ? dataRes.value : {};
-    if (dataRes.status === "rejected") {
-      el("compat-output").textContent =
-        "Compatibility check failed: " + dataRes.reason.message;
-    }
     const dp = el("deploy-state-pill");
     dp.textContent = ov.deployed
       ? "Deployed (" + ov.xui_tag + ")"

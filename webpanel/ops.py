@@ -247,7 +247,7 @@ def _summarize_command_output(rc: int, lines: list[str], title: str) -> str:
             last_err = re.sub(r"^\[(ERROR|CRITICAL)\]\s*", "", s)
 
     if root_cause and resolution:
-        return f"{root_cause} — {resolution}"
+        return f"{root_cause}: {resolution}"
     if root_cause:
         return root_cause
     if last_err:
@@ -286,6 +286,8 @@ class DeployOps:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_conds: dict[str, threading.Condition] = {}
         self._pub_ip_cache: dict[str, Any] = {"ts": -1000.0, "v4": "", "v6": ""}
+        self._protected_paths_cache: list[str] = []
+        self._protected_paths_cache_ts = -1000.0
         self._load_history_from_disk()
 
     @property
@@ -323,6 +325,8 @@ class DeployOps:
         if not os.path.isfile(self.ops_history_path):
             return
         try:
+            if os.path.getsize(self.ops_history_path) > 16 * 1024 * 1024:
+                return
             with open(self.ops_history_path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if not isinstance(raw, list):
@@ -610,11 +614,17 @@ class DeployOps:
                     buffer += chunk
                     while b"\n" in buffer:
                         raw, buffer = buffer.split(b"\n", 1)
-                        saw_trailing_newline = True
                         if discarding:
                             discarding = False
                             continue
-                        _emit(raw.decode("utf-8", "replace").rstrip("\r"))
+                        saw_trailing_newline = True
+                        if len(raw) > 16384:
+                            _emit(
+                                raw[:8192].decode("utf-8", "replace")
+                                + " [line truncated]"
+                            )
+                        else:
+                            _emit(raw.decode("utf-8", "replace").rstrip("\r"))
                     if len(buffer) > 16384:
                         if not discarding:
                             _emit(
@@ -623,16 +633,24 @@ class DeployOps:
                             )
                         buffer = b""
                         discarding = True
-                    if buffer:
                         saw_trailing_newline = False
                 if buffer and not discarding:
-                    _emit(buffer.decode("utf-8", "replace").rstrip("\r"))
+                    if len(buffer) > 16384:
+                        _emit(
+                            buffer[:8192].decode("utf-8", "replace")
+                            + " [line truncated]"
+                        )
+                    else:
+                        _emit(buffer.decode("utf-8", "replace").rstrip("\r"))
                 proc.stdout.close()
                 try:
                     rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     self._kill_process_group(proc)
-                    rc = proc.wait()
+                    try:
+                        rc = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        rc = 124
             finally:
                 timer.cancel()
 
@@ -745,7 +763,9 @@ class DeployOps:
                 lines = job.setdefault("lines", [])
                 lines.append(clean)
                 if len(lines) > self.MAX_JOB_LINES:
-                    del lines[: len(lines) - self.MAX_JOB_LINES]
+                    dropped = len(lines) - self.MAX_JOB_LINES
+                    del lines[:dropped]
+                    job["_line_base"] = int(job.get("_line_base", 0)) + dropped
                 # Infer stage & smooth progress from structured manage.sh markers
                 m_stage = re.search(r"\[([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)\]", clean)
                 if m_stage:
@@ -772,7 +792,13 @@ class DeployOps:
 
     def _snapshot_job(self, job: dict[str, Any], since: int = 0) -> dict[str, Any]:
         lines = [auth.sanitize_log_text(str(ln)) for ln in (job.get("lines") or [])]
-        idx = max(0, min(len(lines), int(since)))
+        base = max(0, int(job.get("_line_base", 0) or 0))
+        try:
+            since_i = int(since)
+        except (TypeError, ValueError):
+            since_i = 0
+        idx = max(0, min(len(lines), since_i - base))
+        total = base + len(lines)
         try:
             progress = int(job.get("progress", 0))
         except (TypeError, ValueError):
@@ -795,8 +821,8 @@ class DeployOps:
             "returncode": job.get("returncode"),
             "summary": auth.sanitize_log_text(str(job.get("summary") or "")),
             "meta": dict(job.get("meta") or {}),
-            "total_lines": len(lines),
-            "next_index": len(lines),
+            "total_lines": total,
+            "next_index": total,
             "lines": lines[idx:],
         }
 
@@ -847,7 +873,8 @@ class DeployOps:
             job = self._jobs.get(job_id)
             if not job or (actor is not None and job.get("actor") != actor):
                 return None
-            if len(job.get("lines") or []) > after_index or job.get("status") in ("succeeded", "failed"):
+            total = int(job.get("_line_base", 0) or 0) + len(job.get("lines") or [])
+            if total > after_index or job.get("status") in ("succeeded", "failed"):
                 return self._snapshot_job(job, since=after_index)
             cond = self._job_conds.get(job_id)
             if not cond:
@@ -905,15 +932,7 @@ class DeployOps:
                 )
             self._jobs[job_id] = job_record
             self._job_conds[job_id] = threading.Condition(self._jobs_lock)
-            if len(self._jobs) > self.MAX_HISTORY_ITEMS:
-                done_keys = sorted(
-                    [k for k, v in self._jobs.items() if v.get("status") in ("succeeded", "failed")],
-                    key=lambda k: str(self._jobs[k].get("started_at", "")),
-                )
-                while len(self._jobs) > self.MAX_HISTORY_ITEMS and done_keys:
-                    victim = done_keys.pop(0)
-                    self._jobs.pop(victim, None)
-                    self._job_conds.pop(victim, None)
+            self._prune_history_locked()
 
         def _emit(line: str) -> None:
             self._update_job(job_id, append_line=line)
@@ -1020,8 +1039,22 @@ class DeployOps:
         }
         with self._jobs_lock:
             self._jobs[job_id] = rec
+            self._prune_history_locked()
         self._save_history_to_disk()
         return rec
+
+    def _prune_history_locked(self) -> None:
+        """Bound in-memory job records; only terminal entries are evicted."""
+        if len(self._jobs) <= self.MAX_HISTORY_ITEMS:
+            return
+        done_keys = sorted(
+            [k for k, v in self._jobs.items() if v.get("status") in ("succeeded", "failed")],
+            key=lambda k: str(self._jobs[k].get("started_at", "")),
+        )
+        while len(self._jobs) > self.MAX_HISTORY_ITEMS and done_keys:
+            victim = done_keys.pop(0)
+            self._jobs.pop(victim, None)
+            self._job_conds.pop(victim, None)
 
     def _read_compose_tag(self) -> str:
         compose_path = os.path.join(self.install_dir, "compose.yaml")
@@ -1162,6 +1195,7 @@ class DeployOps:
             "mem_percent": 0,
             "swap_used_mb": 0,
             "swap_total_mb": 0,
+            "swap_percent": 0,
             "disk_root": "unavailable",
             "disk_used_gb": 0.0,
             "disk_total_gb": 0.0,
@@ -1210,6 +1244,10 @@ class DeployOps:
             if "SwapTotal" in meminfo and "SwapFree" in meminfo:
                 metrics["swap_total_mb"] = meminfo["SwapTotal"] // 1024
                 metrics["swap_used_mb"] = max(0, (meminfo["SwapTotal"] - meminfo["SwapFree"]) // 1024)
+                if metrics["swap_total_mb"] > 0:
+                    metrics["swap_percent"] = min(
+                        100, int((metrics["swap_used_mb"] / metrics["swap_total_mb"]) * 100)
+                    )
         except Exception:
             pass
         try:
@@ -1468,7 +1506,19 @@ class DeployOps:
             "sub_domain": proxy_cfg.get("SUB_DOMAIN", "") if proxy_cfg.get("SUB_MODE") == "dedicated" else "",
         }
 
-    def get_protected_paths(self) -> list[str]:
+    def get_protected_paths(self, fresh: bool = False) -> list[str]:
+        """Protected routes (panel, subscriptions, WebPanel, loopback inbounds).
+
+        The manage.sh lookup spawns a subprocess, so results are cached
+        briefly; callers that just changed routing pass ``fresh=True``.
+        """
+        now = time.monotonic()
+        if (
+            not fresh
+            and self._protected_paths_cache
+            and now - self._protected_paths_cache_ts < 15.0
+        ):
+            return list(self._protected_paths_cache)
         proxy_cfg = read_kv_conf(self.proxy_conf_path)
         wp_cfg = read_kv_conf(self.webpanel_conf_path)
         paths: list[str] = []
@@ -1487,6 +1537,8 @@ class DeployOps:
                     p = line.strip()
                     if p.startswith("/") and p != "/" and p not in paths:
                         paths.append(p)
+        self._protected_paths_cache = list(paths)
+        self._protected_paths_cache_ts = now
         return paths
 
     def get_overview(self) -> dict[str, Any]:
@@ -2136,6 +2188,13 @@ class DeployOps:
         ok_sp, sub_port = validate_port_value(payload.get("sub_port", 2096))
         sub_path = normalize_webpath(str(payload.get("sub_path", "/sub/")))
         sub_json_path = normalize_webpath(str(payload.get("sub_json_path", "/json/")))
+        for bfield in ("use_panel_cert", "use_sub_cert"):
+            if bfield in payload and not isinstance(payload[bfield], bool):
+                return {
+                    "ok": False,
+                    "returncode": 2,
+                    "error": f"Field '{bfield}' must be a boolean.",
+                }
         use_panel_cert = bool(payload.get("use_panel_cert", False))
         use_sub_cert = bool(payload.get("use_sub_cert", False))
 
@@ -2224,7 +2283,7 @@ class DeployOps:
                 return {"ok": False, "returncode": 2, "error": "Invalid listen IP address."}
             commands.append(["settings", "set-listen", lip or "all"])
 
-        if payload.get("randomize_path"):
+        if payload.get("randomize_path") is True:
             commands.append(["settings", "set-webpath", "random"])
         elif payload.get("web_path") is not None and str(payload.get("web_path")).strip() != "":
             wp = normalize_webpath(str(payload.get("web_path")))
@@ -2283,7 +2342,14 @@ class DeployOps:
     def update_subscription_settings(
         self, payload: dict[str, Any], *, async_mode: bool = False, actor: str = "admin"
     ) -> dict[str, Any]:
-        enable = bool(payload.get("enable", True))
+        for bfield, default in (("enable", True), ("json_enable", True), ("encrypt", True)):
+            if bfield in payload and not isinstance(payload[bfield], bool):
+                return {
+                    "ok": False,
+                    "returncode": 2,
+                    "error": f"Field '{bfield}' must be a boolean.",
+                }
+        enable = payload.get("enable", True)
         if not enable:
             args = ["settings", "set-sub", "enable=false"]
         else:
@@ -2298,9 +2364,9 @@ class DeployOps:
             listen_ip = str(payload.get("listen_ip", "")).strip()
             ok_p, port = validate_port_value(payload.get("port", 2096))
             path = normalize_webpath(str(payload.get("path", "/sub/")))
-            json_en = bool(payload.get("json_enable", True))
+            json_en = payload.get("json_enable", True)
             json_path = normalize_webpath(str(payload.get("json_path", "/json/")))
-            encrypt = bool(payload.get("encrypt", True))
+            encrypt = payload.get("encrypt", True)
 
             if dom and dom not in ("none", "-") and not validate_domain_name(dom):
                 return {"ok": False, "returncode": 2, "error": "Invalid subscription domain."}
@@ -2799,15 +2865,23 @@ class DeployOps:
 
             changed = prev_active != new_state["active_state"]
             sync_out = ""
+            sync_failed = False
             if changed and sync_caddy_on_change and os.path.isfile(self.proxy_conf_path):
                 with self._op_locked():
-                    _, sync_out = self._run_manage(["proxy", "sync-caddy"], timeout=45)
+                    sync_rc, sync_out = self._run_manage(["proxy", "sync-caddy"], timeout=45)
+                if sync_rc != 0:
+                    # Caddy kept the previous configuration; revert the state
+                    # file so status/UI never claim a fallback that is not live.
+                    sync_failed = True
+                    probe.save_probe_state(self.probe_state_path, prev_state)
+                    new_state = prev_state
             return {
-                "changed": changed,
+                "changed": changed and not sync_failed,
                 "state": new_state,
                 "primary": primary_probe,
                 "secondary": secondary_probe,
                 "sync_output": sync_out,
+                "sync_failed": sync_failed,
             }
 
     def update_probe_config(self, payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -2858,11 +2932,21 @@ class DeployOps:
         cfg = probe.load_probe_conf(self.probe_conf_path)
         index_path = os.path.join(self.install_dir, "caddy", "site", "index.html")
         custom_active = False
+        custom_html = ""
         if os.path.isfile(index_path):
             try:
                 with open(index_path, "r", encoding="utf-8", errors="replace") as fh:
                     head = fh.read(1024)
                 custom_active = "<!-- static-site-template:" not in head
+                if custom_active and "<!-- static-site-template:" in head:
+                    custom_active = False
+                if custom_active:
+                    # Return the operator's custom HTML so the editor can
+                    # preserve it across edits (bounded to the 512 KB limit).
+                    with open(index_path, "r", encoding="utf-8", errors="replace") as fh:
+                        custom_html = fh.read(524289)
+                    if len(custom_html) > 524288:
+                        custom_html = ""
             except OSError:
                 pass
         return {
@@ -2871,6 +2955,7 @@ class DeployOps:
             "tagline": cfg.get("DECOY_SITE_TAGLINE", "Managed Edge Infrastructure & Reliability Engineering"),
             "contact_email": cfg.get("DECOY_CONTACT_EMAIL", "hello@meridiancloud.example"),
             "custom_html_active": custom_active,
+            "custom_html": custom_html,
             "themes": [
                 {"id": "cloud", "label": "Meridian Cloud Systems (Infrastructure / Edge)"},
                 {"id": "studio", "label": "Northstar Digital Studio (Product & Design)"},
@@ -2891,11 +2976,11 @@ class DeployOps:
             ok_d, err_d = probe.validate_decoy_fields(theme, site_name, tagline, email)
             if not ok_d:
                 return False, {"error": err_d}
+            if custom_html is not None and not isinstance(custom_html, str):
+                return False, {"error": "Custom HTML must be a string."}
             has_custom = isinstance(custom_html, str) and bool(custom_html.strip())
             if has_custom and len(custom_html.encode("utf-8")) > 524288:
                 return False, {"error": "Custom HTML exceeds 512 KB limit."}
-            if custom_html is not None and not isinstance(custom_html, str):
-                return False, {"error": "Custom HTML must be a string."}
 
             updated = dict(current)
             updated["DECOY_THEME"] = theme
@@ -2903,16 +2988,37 @@ class DeployOps:
             updated["DECOY_SITE_TAGLINE"] = tagline
             updated["DECOY_CONTACT_EMAIL"] = email
 
+            site_dir = os.path.join(self.install_dir, "caddy", "site")
+            index_path = os.path.join(site_dir, "index.html")
+            previous_html: bytes | None = None
+            if os.path.isfile(index_path):
+                try:
+                    with open(index_path, "rb") as fh:
+                        previous_html = fh.read()
+                except OSError:
+                    previous_html = None
+
+            def _restore_index() -> None:
+                if previous_html is None:
+                    return
+                try:
+                    fd2, tmp2 = tempfile.mkstemp(prefix=".index-restore-", suffix=".html", dir=site_dir)
+                    with os.fdopen(fd2, "wb") as fh2:
+                        fh2.write(previous_html)
+                    os.chmod(tmp2, 0o644)
+                    os.replace(tmp2, index_path)
+                except OSError:
+                    pass
+
             if has_custom:
-                site_dir = os.path.join(self.install_dir, "caddy", "site")
                 os.makedirs(site_dir, mode=0o755, exist_ok=True)
                 fd, tmp_path = tempfile.mkstemp(prefix=".index-", suffix=".html", dir=site_dir)
                 try:
                     os.chmod(tmp_path, 0o644)
                     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                         fh.write(custom_html)
-                    os.replace(tmp_path, os.path.join(site_dir, "index.html"))
-                    os.chmod(os.path.join(site_dir, "index.html"), 0o644)
+                    os.replace(tmp_path, index_path)
+                    os.chmod(index_path, 0o644)
                 except Exception as exc:  # noqa: BLE001
                     try:
                         os.unlink(tmp_path)
@@ -2923,7 +3029,11 @@ class DeployOps:
                             f"Failed to write custom decoy HTML: {exc}"
                         )
                     }
-                probe.save_probe_conf(self.probe_conf_path, updated)
+                try:
+                    probe.save_probe_conf(self.probe_conf_path, updated)
+                except OSError as exc:
+                    _restore_index()
+                    return False, {"error": auth.sanitize_log_text(f"Failed to save decoy config: {exc}")}
                 return True, {"decoy": self.get_decoy_config(), "output": "Applied custom decoy index.html."}
 
             probe.save_probe_conf(self.probe_conf_path, updated)
@@ -2931,6 +3041,7 @@ class DeployOps:
                 rc, out = self._run_manage(["proxy", "decoy-apply"], timeout=45)
             if rc != 0:
                 probe.save_probe_conf(self.probe_conf_path, current)
+                _restore_index()
                 return False, {"error": out or "Failed to regenerate decoy website."}
             return True, {"decoy": self.get_decoy_config(), "output": out}
 

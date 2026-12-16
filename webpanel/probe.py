@@ -19,7 +19,7 @@ DOMAIN_RE = re.compile(
     r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$"
 )
 EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
-FORBIDDEN_URL_CHARS = re.compile(r"[\x00-\x1f\x7f\s\"'<>`{}\[\];\\]")
+FORBIDDEN_URL_CHARS = re.compile(r"[\x00-\x1f\x7f\s\"'<>`{}\[\];\\#]")
 
 DECOY_THEMES = ("cloud", "studio", "docs")
 REDIRECT_STATUSES = ("301", "302", "307")
@@ -278,6 +278,10 @@ def validate_redirect_url(url: str, resolve_dns: bool = True) -> tuple[bool, str
         return False, "Redirect URL must start with http:// or https://."
     if username or password:
         return False, "Redirect URL cannot contain embedded credentials."
+    # Reject an empty explicit port such as "https://example.com:/".
+    netloc = parsed.netloc or ""
+    if netloc.endswith(":"):
+        return False, "Malformed URL (empty port)."
     if port is not None and not (1 <= port <= 65535):
         return False, "Invalid port in redirect URL."
 
@@ -369,7 +373,7 @@ def validate_probe_update(payload: dict[str, Any]) -> tuple[bool, dict[str, Any]
             val = payload[bkey]
             if isinstance(val, bool):
                 cfg[bkey] = val
-            elif isinstance(val, str):
+            elif isinstance(val, str) and val.strip().lower() in ("true", "false"):
                 cfg[bkey] = val.strip().lower() == "true"
             else:
                 return False, {}, f"Invalid boolean for {bkey}."
@@ -491,7 +495,13 @@ def save_probe_conf(path: str, cfg: dict[str, Any]) -> None:
         if isinstance(v, bool):
             s = "true" if v else "false"
         else:
-            s = str(v).replace('"', "").replace("\n", " ").replace("\r", "")
+            s = (
+                str(v)
+                .replace('"', "")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .replace("\t", " ")
+            )
         lines.append(f'{k}="{s}"\n')
 
     fd, tmp_path = tempfile.mkstemp(prefix=".probe-", suffix=".conf", dir=parent)

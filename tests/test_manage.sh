@@ -838,10 +838,10 @@ test_versioning_and_self_update() {
     cat > "$mock_remote/manage.sh" <<'EOF'
 #!/usr/bin/env bash
 # 3X-UI Manager
-DEPLOY_VERSION="3.1.0"
+DEPLOY_VERSION="3.2.0"
 exit 0
 EOF
-    printf '__version__ = "3.1.0"\n' > "$mock_remote/webpanel/__init__.py"
+    printf '__version__ = "3.2.0"\n' > "$mock_remote/webpanel/__init__.py"
     printf 'AUTH=1\n' > "$mock_remote/webpanel/auth.py"
     printf 'PROBE=1\n' > "$mock_remote/webpanel/probe.py"
     printf 'OPS=1\n' > "$mock_remote/webpanel/ops.py"
@@ -855,11 +855,11 @@ EOF
     printf 'tampered\n' > "$mock_remote/tampered.sh"
     assert_fail "_verify_checksum_if_present rejects tampered manage.sh" _verify_checksum_if_present "$mock_remote/SHA256SUMS.txt" "manage.sh" "$mock_remote/tampered.sh" >/dev/null 2>&1
 
-    _deploy_latest_release_ref() { printf 'v3.1.0|3.1.0|release'; }
+    _deploy_latest_release_ref() { printf 'v3.2.0|3.2.0|release'; }
     _download_release_checksums() { cp "$mock_remote/SHA256SUMS.txt" "$2"; }
     _deploy_http_get() {
         local url="$1" dst="${2:-}"
-        local rel="${url#*v3.1.0/}"
+        local rel="${url#*v3.2.0/}"
         if [[ -n "$dst" ]]; then
             cp "$mock_remote/$rel" "$dst"
         else
@@ -877,11 +877,11 @@ EOF
     local upd_out
     upd_out=$(WEBPANEL_NO_SELF_RESTART=1 self_update)
     assert_contains "$upd_out" "UPDATED_FROM=${DEPLOY_VERSION}" "self_update reports previous version"
-    assert_contains "$upd_out" "UPDATED_TO=3.1.0" "self_update reports updated script version"
-    assert_contains "$upd_out" "UPDATED_REF=v3.1.0" "self_update reports applied ref"
+    assert_contains "$upd_out" "UPDATED_TO=3.2.0" "self_update reports updated script version"
+    assert_contains "$upd_out" "UPDATED_REF=v3.2.0" "self_update reports applied ref"
     assert_contains "$upd_out" "WEBPANEL_RESTART_REQUIRED=true" "self_update signals deferred WebPanel restart"
-    assert_eq "3.1.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "self_update installed new CLI binary"
-    assert_contains "$(< "$upd_dir/webpanel/__init__.py")" "3.1.0" "self_update synced WebPanel version"
+    assert_eq "3.2.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "self_update installed new CLI binary"
+    assert_contains "$(< "$upd_dir/webpanel/__init__.py")" "3.2.0" "self_update synced WebPanel version"
     assert_ok "self_update synced webpanel/manage.sh" test -x "$upd_dir/webpanel/manage.sh"
 
     INSTALL_DIR="$orig_install"
@@ -1097,7 +1097,7 @@ SH
     cat > "$upd_remote/manage.sh" <<'EOF'
 #!/usr/bin/env bash
 # 3X-UI Manager
-DEPLOY_VERSION="3.1.0"
+DEPLOY_VERSION="3.2.0"
 exit 0
 EOF
     (cd "$upd_remote" && if command -v sha256sum >/dev/null 2>&1; then sha256sum manage.sh; else shasum -a 256 manage.sh; fi) > "$upd_remote/SHA256SUMS.txt"
@@ -1111,7 +1111,7 @@ EOF
     }
     _download_release_checksums() { return 1; }
     AUTO_YES=true
-    assert_fail "self-update aborts when SHA256SUMS missing" self_update "v3.1.0" >/dev/null 2>&1
+    assert_fail "self-update aborts when SHA256SUMS missing" self_update "v3.2.0" >/dev/null 2>&1
     assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "missing-sums update left binary unchanged"
 
     _download_release_checksums() { cp "$upd_remote/SHA256SUMS.txt" "$2"; }
@@ -1131,7 +1131,7 @@ EOF
             *) return 1 ;;
         esac
     }
-    assert_fail "self-update fails when webpanel sync fails" self_update "v3.1.0" >/dev/null 2>&1
+    assert_fail "self-update fails when webpanel sync fails" self_update "v3.2.0" >/dev/null 2>&1
     assert_eq "2.0.0" "$(_deploy_extract_script_version "$BIN_INSTALL_PATH")" "webpanel failure rolled back CLI binary"
     assert_eq "SERVER=old" "$(< "$upd_install/webpanel/server.py")" "webpanel failure kept old webpanel files"
 
@@ -1202,8 +1202,88 @@ test_certs_issue_arg_parsing() {
     assert_not_contains "$out" "Unknown option" "no unknown-option rejection"
 }
 
+# ─── 14. Audit Hardening Regression Tests ───────────────────────────────────
+test_audit_hardening_regressions() {
+    REMOTE=false
+    AUTO_YES=true
+    INTERACTIVE=false
+    run() { bash -c "$1"; }
+    run_out() { bash -c "$1" 2>/dev/null; }
+    run_q() { bash -c "$1" &>/dev/null; }
+    INBOUNDS_OVERRIDE=""
+
+    # SSRF: Bash validator rejects what Python rejects (fragments, IPv6
+    # documentation/multicast/mapped forms, numeric host encodings).
+    assert_fail "bash rejects redirect fragment" validate_redirect_url "https://example.com/#frag"
+    assert_fail "bash rejects IPv6 documentation range" validate_redirect_url "https://[2001:db8::1]/"
+    assert_fail "bash rejects IPv6 multicast" validate_redirect_url "https://[ff02::1]/"
+    assert_fail "bash rejects IPv4-mapped IPv6" validate_redirect_url "https://[::ffff:127.0.0.1]/"
+    assert_fail "bash rejects short numeric host" validate_redirect_url "https://127.1/"
+    assert_fail "bash rejects hex numeric host" validate_redirect_url "https://0x7f000001/"
+    assert_fail "bash rejects octal numeric host" validate_redirect_url "https://0177.0.0.1/"
+    assert_fail "bash rejects empty port" validate_redirect_url "https://example.com:/x"
+    assert_ok   "bash accepts normal https URL" validate_redirect_url "https://www.cloudflare.com/path"
+
+    # Log redaction covers YAML DSN, generic passwords/tokens and URL userinfo.
+    local red_out
+    red_out=$(_sanitize_log_text "XUI_DB_DSN: postgres://u:YamlSecret9@127.0.0.1/db password=FooSecret9 Authorization: Bearer BearerSecret9")
+    assert_not_contains "$red_out" "YamlSecret9" "bash log redacts YAML DSN"
+    assert_not_contains "$red_out" "FooSecret9" "bash log redacts generic password"
+    assert_not_contains "$red_out" "BearerSecret9" "bash log redacts bearer token"
+
+    # save_probe_conf fails closed on invalid values and never leaves a file.
+    local pd="$TEST_TMP/probe-validate"
+    mkdir -p "$pd/caddy"
+    INSTALL_DIR="$pd"
+    DECOY_THEME="cloud"; DECOY_SITE_NAME="Valid Name"; DECOY_SITE_TAGLINE="Valid Tagline"
+    DECOY_CONTACT_EMAIL="ops@example.com"
+    PROBE_REDIRECT_ENABLED=false; PROBE_REDIRECT_TARGET="https://www.cloudflare.com"
+    PROBE_REDIRECT_STATUS="302"; PROBE_FALLBACK_MODE="decoy"; PROBE_FALLBACK_URL=""
+    PROBE_CHECK_INTERVAL=60
+    PROBE_DETECT_SCANNERS=true; PROBE_DETECT_CRAWLERS=false; PROBE_DETECT_CLI=true
+    PROBE_DETECT_EMPTY_UA=true; PROBE_DETECT_BAD_METHODS=true; PROBE_DETECT_PATHS=true
+    PROBE_CUSTOM_UA=""; PROBE_CUSTOM_PATHS=""; PROBE_BLOCK_CIDRS=""; PROBE_ALLOW_CIDRS=""
+    assert_ok "valid probe configuration saves" save_probe_conf
+    PROBE_REDIRECT_TARGET="http://127.0.0.1/evil"
+    assert_fail "save_probe_conf rejects private redirect target" save_probe_conf >/dev/null 2>&1
+    PROBE_REDIRECT_TARGET="https://www.cloudflare.com"
+    DECOY_THEME="not-a-theme"
+    assert_fail "save_probe_conf rejects unknown theme" save_probe_conf >/dev/null 2>&1
+    DECOY_THEME="cloud"
+    DECOY_SITE_NAME="bad<tag>"
+    assert_fail "save_probe_conf rejects markup in site name" save_probe_conf >/dev/null 2>&1
+    DECOY_SITE_NAME="Valid Name"
+    PROBE_CHECK_INTERVAL="999999"
+    assert_fail "save_probe_conf rejects out-of-range interval" save_probe_conf >/dev/null 2>&1
+    PROBE_CHECK_INTERVAL="60"
+
+    # save_config refuses to follow a pre-planted symlink.
+    local sym_dir="$TEST_TMP/symlink-config"
+    mkdir -p "$sym_dir"
+    CONFIG_FILE="$sym_dir/link.conf"
+    ln -s "$sym_dir/target.conf" "$CONFIG_FILE"
+    assert_fail "save_config refuses symlink target" save_config >/dev/null 2>&1
+    assert_fail "save_config did not create symlink target" test -e "$sym_dir/target.conf"
+    CONFIG_FILE="$TEST_TMP/home/.3xui-manager.conf"
+
+    # Restore shared globals the later decoy/Caddy tests rely on.
+    DECOY_THEME="cloud"
+    DECOY_SITE_NAME="Meridian Cloud Systems"
+    DECOY_SITE_TAGLINE="Managed Edge Infrastructure & Reliability Engineering"
+    DECOY_CONTACT_EMAIL="hello@meridiancloud.example"
+    PROBE_REDIRECT_ENABLED=false
+    PROBE_REDIRECT_TARGET="https://www.cloudflare.com"
+    PROBE_REDIRECT_STATUS="302"
+    PROBE_FALLBACK_MODE="decoy"
+    PROBE_FALLBACK_URL=""
+    PROBE_CHECK_INTERVAL="60"
+    INSTALL_DIR="$XUI_INSTALL_DIR"
+    BACKUP_DIR="$XUI_BACKUP_DIR"
+}
+
 test_validators
 test_certs_issue_arg_parsing
+test_audit_hardening_regressions
 test_panel_parsing_and_urls
 test_caddy_and_decoy
 test_compose_generation

@@ -8,6 +8,11 @@
     />
     <meta name="color-scheme" content="dark light" />
     <title>3xui-deploy · Control Plane</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='6' fill='%231b1f2a'/%3E%3Cpath d='M24 8l12 4.5V22c0 7.6-5.1 14.7-12 18C17.1 36.7 12 29.6 12 22v-9.5L24 8zm-1.6 21.6l8.4-8.4-2.1-2.1-6.3 6.3-2.7-2.7-2.1 2.1 4.8 4.8z' fill='%23f7f8fa'/%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="assets/app.css" />
   </head>
   <body>
@@ -106,7 +111,7 @@
         <div class="brand-mark"><svg class="brand-logo" viewBox="0 0 48 48" aria-hidden="true"><rect class="logo-bg" width="48" height="48" rx="2"/><path class="logo-fg" d="M24 8l12 4.5V22c0 7.6-5.1 14.7-12 18C17.1 36.7 12 29.6 12 22v-9.5L24 8zm-1.6 21.6l8.4-8.4-2.1-2.1-6.3 6.3-2.7-2.7-2.1 2.1 4.8 4.8z"/></svg><span class="brand-text"><span class="brand-name">3xui-deploy</span><span class="brand-sub">Control Plane</span></span></div>
         <div class="login-brand-copy">
           <h2>One server.<br />Kept running.</h2>
-          <p>The field manual for your 3x-ui stack: deployment, certificates, domains, decoy routing and backups, operated from a single console.</p>
+          <p>The operator console for your 3x-ui stack: deployment, certificates, domains, decoy routing and backups, managed from one place.</p>
           <ul class="login-feature-list">
             <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg> TLS &amp; domain management</li>
             <li><svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg> Decoy &amp; probe protection</li>
@@ -895,6 +900,11 @@
                   <div class="panel-header">
                     <h3>3X-UI Listening IP, Port &amp; Security</h3>
                   </div>
+                  <div
+                    id="panel-default-creds-alert"
+                    class="alert alert-error hidden"
+                    role="alert"
+                  ></div>
                   <form id="panel-settings-form" class="stack-sm">
                     <div class="grid-two-tight">
                       <label class="field">
@@ -1150,9 +1160,10 @@
                 <article class="panel stack-md">
                   <div class="panel-header">
                     <h3>TCP BBR Tuning &amp; Host Firewall</h3>
-                    <span id="fw-backend-pill" class="pill pill-neutral"
-                      >--</span
-                    >
+                    <div class="btn-row">
+                      <span id="bbr-state-pill" class="pill pill-neutral">--</span>
+                      <span id="fw-backend-pill" class="pill pill-neutral">--</span>
+                    </div>
                   </div>
                   <div class="list-item">
                     <div>
